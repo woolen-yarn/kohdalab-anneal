@@ -102,6 +102,8 @@ mod k3sc {
     const USB_TIMEOUT: Duration = Duration::from_millis(250);
 
     pub struct K3scLink {
+        // Unused on Windows, where control transfers use the interface.
+        #[cfg_attr(windows, allow(dead_code))]
         device: nusb::Device,
         out_ep: nusb::Endpoint<Interrupt, Out>,
         in_ep: nusb::Endpoint<Interrupt, In>,
@@ -219,20 +221,21 @@ mod k3sc {
         }
 
         fn control(&self, request: u8, index: u16) -> Result<Vec<u8>, LinkError> {
-            self.device
-                .control_in(
-                    ControlIn {
-                        control_type: ControlType::Vendor,
-                        recipient: Recipient::Device,
-                        request,
-                        value: 0,
-                        index,
-                        length: 4,
-                    },
-                    USB_TIMEOUT,
-                )
-                .wait()
-                .map_err(usb)
+            let setup = ControlIn {
+                control_type: ControlType::Vendor,
+                recipient: Recipient::Device,
+                request,
+                value: 0,
+                index,
+                length: 4,
+            };
+            // WinUSB has no device-level handle: control transfers go through
+            // the claimed interface. Linux and macOS keep the tested device path.
+            #[cfg(windows)]
+            let reply = self._interface.control_in(setup, USB_TIMEOUT).wait();
+            #[cfg(not(windows))]
+            let reply = self.device.control_in(setup, USB_TIMEOUT).wait();
+            reply.map_err(usb)
         }
 
         fn read_chunk(&mut self) -> Result<Vec<u8>, LinkError> {
