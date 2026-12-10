@@ -1,0 +1,63 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        # ubuntu-22.04 is the oldest Linux the DEB/tar.gz packages support.
+        # Windows is not supported: the furnace's USB bridge has no WinUSB driver.
+        os: [ubuntu-22.04, macos-15]
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Linux GUI dependencies
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/linux-gui-deps
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      # Simulation only; no furnace is opened.
+      - name: Test
+        run: cargo test --locked
+      - name: Test Python control SDK
+        working-directory: bindings/control
+        run: python3 -m unittest -v test_control
+
+  # Builds the locked dependency graph with the declared rust-version
+  # instead of the pinned rust-toolchain.toml release.
+  msrv:
+    name: MSRV
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Linux GUI dependencies
+        uses: ./.github/actions/linux-gui-deps
+      - name: Check with the declared rust-version
+        run: |
+          msrv=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["rust-version"])')
+          rustup toolchain install "$msrv" --profile minimal
+          cargo "+$msrv" check --locked --all-targets

@@ -1,0 +1,4 @@
+# KohdaLab Anneal: let the logged-in user and the dialout group open the
+# MILA-5000 rear USB bridge (OMRON K3SC-class USB-RS485, 0590:001C) without sudo.
+# Install: sudo cp 99-kohdalab-anneal.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger
+SUBSYSTEM=="usb", ATTR{idVendor}=="0590", ATTR{idProduct}=="001c", MODE="0660", GROUP="dialout", TAG+="uaccess"

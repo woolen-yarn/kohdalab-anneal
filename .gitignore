@@ -1,0 +1,9 @@
+/target
+*.csv
+!examples/*.csv
+.DS_Store
+__pycache__/
+*.pyc
+/venv/
+*.tmp
+/local/

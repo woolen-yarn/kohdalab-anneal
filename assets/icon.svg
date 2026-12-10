@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Lamp-heated anneal profile">
+ <defs>
+  <linearGradient id="bg" x2="1" y2="1"><stop stop-color="#25334b"/><stop offset="1" stop-color="#0b1120"/></linearGradient>
+  <linearGradient id="profile" x1="0" y1="0" x2="1" y2="0"><stop stop-color="#ffd27a"/><stop offset=".55" stop-color="#ff8a3d"/><stop offset="1" stop-color="#e2473b"/></linearGradient>
+  <radialGradient id="glow"><stop stop-color="#ffb35c" stop-opacity=".55"/><stop offset="1" stop-color="#ff7a3a" stop-opacity="0"/></radialGradient>
+ <clipPath id="tile"><rect x="16" y="16" width="480" height="480" rx="112"/></clipPath>
+ </defs>
+ <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#bg)"/>
+ <rect x="18" y="18" width="476" height="476" rx="110" fill="none" stroke="#a5bedf" stroke-opacity=".18" stroke-width="3"/>
+ <!-- Infrared lamps above the sample. -->
+ <ellipse cx="256" cy="140" rx="230" ry="190" fill="url(#glow)" clip-path="url(#tile)"/>
+ <path d="M120 110H392M120 142H392" stroke="#ffcf8a" stroke-width="14" stroke-linecap="round"/>
+ <!-- Baseline and temperature program: ramp, hold, cool. -->
+ <path d="M104 392H408" stroke="#a5bedf" stroke-opacity=".35" stroke-width="8" stroke-linecap="round"/>
+ <path d="M104 370L150 370L238 214L328 214L408 360" fill="none" stroke="#071723" stroke-width="34" stroke-linecap="round" stroke-linejoin="round"/>
+ <path d="M104 370L150 370L238 214L328 214L408 360" fill="none" stroke="url(#profile)" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
+ <circle cx="238" cy="214" r="15" fill="#fff4dc"/>
+</svg>

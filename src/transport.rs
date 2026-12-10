@@ -1,0 +1,240 @@
+//! Byte transports that carry CompoWay/F frames to the controller.
+//!
+//! The MILA-5000 rear USB-B port is an OMRON K3SC-class USB-RS485 bridge
+//! (VID 0590, PID 001C). It has no CDC/serial class driver on Linux, so we
+//! drive it directly: interrupt OUT 0x06 carries request bytes; vendor
+//! control-IN request 0x81 (wIndex 4) reports how many bytes are waiting;
+//! interrupt IN 0x85 returns them. This sequence was recorded from the
+//! OMRON driver under Windows and reproduced on Linux on 2026-12-10.
+
+use std::fmt;
+use std::time::{Duration, Instant};
+
+use crate::compoway::{self, MAX_FRAME, STX};
+
+pub const K3SC_VENDOR: u16 = 0x0590;
+pub const K3SC_PRODUCT: u16 = 0x001C;
+
+#[derive(Debug)]
+pub enum LinkError {
+    NotFound,
+    Ambiguous(usize),
+    Usb(String),
+    Timeout,
+    Frame(compoway::FrameError),
+}
+
+impl fmt::Display for LinkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound => write!(f, "MILA-5000 USB bridge (0590:001C) not found"),
+            Self::Ambiguous(n) => write!(f, "{n} USB bridges found; connect only one"),
+            Self::Usb(e) => write!(f, "USB error: {e}"),
+            Self::Timeout => write!(f, "controller did not answer in time"),
+            Self::Frame(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for LinkError {}
+
+impl From<compoway::FrameError> for LinkError {
+    fn from(e: compoway::FrameError) -> Self {
+        Self::Frame(e)
+    }
+}
+
+/// A half-duplex request/response link.
+pub trait Link: Send {
+    /// Send one complete request frame and return one complete response frame.
+    fn transact(&mut self, request: &[u8], timeout: Duration) -> Result<Vec<u8>, LinkError>;
+    fn describe(&self) -> String;
+    fn is_simulated(&self) -> bool {
+        false
+    }
+}
+
+/// Collect bytes from `next_chunk` until a complete frame (through BCC) arrives.
+pub fn assemble_frame(
+    mut next_chunk: impl FnMut() -> Result<Vec<u8>, LinkError>,
+    timeout: Duration,
+) -> Result<Vec<u8>, LinkError> {
+    let deadline = Instant::now() + timeout;
+    let mut buffer: Vec<u8> = Vec::new();
+    loop {
+        buffer.extend(next_chunk()?);
+        match buffer.iter().position(|&b| b == STX) {
+            None => buffer.clear(),
+            Some(start) => {
+                buffer.drain(..start);
+                if let Some(len) = compoway::complete_len(&buffer) {
+                    buffer.truncate(len);
+                    return Ok(buffer);
+                }
+                if buffer.len() > MAX_FRAME {
+                    return Err(LinkError::Usb("response exceeds 512 bytes".into()));
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(LinkError::Timeout);
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use k3sc::K3scLink;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod k3sc {
+    use super::*;
+    use nusb::MaybeFuture;
+    use nusb::transfer::{ControlIn, ControlType, In, Interrupt, Out, Recipient};
+
+    const EP_OUT: u8 = 0x06;
+    const EP_IN: u8 = 0x85;
+    const REQ_RECEIVE_COUNT: u8 = 0x81;
+    const REQ_IDENTIFY: u8 = 0x82;
+    const RECEIVE_COUNT_INDEX: u16 = 4;
+    const USB_TIMEOUT: Duration = Duration::from_millis(250);
+
+    pub struct K3scLink {
+        device: nusb::Device,
+        out_ep: nusb::Endpoint<Interrupt, Out>,
+        in_ep: nusb::Endpoint<Interrupt, In>,
+        _interface: nusb::Interface,
+        label: String,
+    }
+
+    fn usb<E: fmt::Display>(e: E) -> LinkError {
+        LinkError::Usb(e.to_string())
+    }
+
+    impl K3scLink {
+        pub fn open() -> Result<Self, LinkError> {
+            let found: Vec<_> = nusb::list_devices()
+                .wait()
+                .map_err(usb)?
+                .filter(|d| d.vendor_id() == K3SC_VENDOR && d.product_id() == K3SC_PRODUCT)
+                .collect();
+            let info = match found.len() {
+                0 => return Err(LinkError::NotFound),
+                1 => &found[0],
+                n => return Err(LinkError::Ambiguous(n)),
+            };
+            let label = format!(
+                "USB bus {} addr {:03} · {}",
+                info.bus_id(),
+                info.device_address(),
+                info.product_string().unwrap_or("USB-RS485 Converter")
+            );
+            let device = info.open().wait().map_err(|e| {
+                if e.kind() == nusb::ErrorKind::PermissionDenied {
+                    LinkError::Usb(
+                        "permission denied; install packaging/99-kohdalab-anneal.rules".into(),
+                    )
+                } else {
+                    usb(e)
+                }
+            })?;
+            let interface = device.detach_and_claim_interface(0).wait().map_err(usb)?;
+            let out_ep = interface.endpoint::<Interrupt, Out>(EP_OUT).map_err(usb)?;
+            let in_ep = interface.endpoint::<Interrupt, In>(EP_IN).map_err(usb)?;
+            let mut link = Self {
+                device,
+                out_ep,
+                in_ep,
+                _interface: interface,
+                label,
+            };
+            let identity = link.control(REQ_IDENTIFY, 0)?;
+            if identity.len() != 4 {
+                return Err(LinkError::Usb("bridge identification failed".into()));
+            }
+            link.drain();
+            Ok(link)
+        }
+
+        fn control(&self, request: u8, index: u16) -> Result<Vec<u8>, LinkError> {
+            self.device
+                .control_in(
+                    ControlIn {
+                        control_type: ControlType::Vendor,
+                        recipient: Recipient::Device,
+                        request,
+                        value: 0,
+                        index,
+                        length: 4,
+                    },
+                    USB_TIMEOUT,
+                )
+                .wait()
+                .map_err(usb)
+        }
+
+        fn read_chunk(&mut self) -> Result<Vec<u8>, LinkError> {
+            let count = self.control(REQ_RECEIVE_COUNT, RECEIVE_COUNT_INDEX)?;
+            if count.len() != 4 {
+                return Err(LinkError::Usb("short receive-count reply".into()));
+            }
+            if u32::from_le_bytes([count[0], count[1], count[2], count[3]]) == 0 {
+                return Ok(Vec::new());
+            }
+            let buf = self.in_ep.allocate(64);
+            let done = self.in_ep.transfer_blocking(buf, USB_TIMEOUT);
+            done.status.map_err(usb)?;
+            Ok(done.buffer[..done.actual_len].to_vec())
+        }
+
+        /// Discard input left over at open. Stops early once two polls in a
+        /// row find nothing, and never takes longer than 100 ms.
+        fn drain(&mut self) {
+            let until = Instant::now() + Duration::from_millis(100);
+            let mut empty = 0;
+            while Instant::now() < until && empty < 2 {
+                match self.read_chunk() {
+                    Ok(chunk) if chunk.is_empty() => empty += 1,
+                    Ok(_) => empty = 0,
+                    Err(_) => break,
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        }
+
+        /// Before a request, throw away a late reply to an earlier request that
+        /// timed out, so it cannot be taken as this request's answer. Bounded:
+        /// at most `STALE_READS` chunks (a frame is far shorter).
+        fn discard_stale(&mut self) -> Result<usize, LinkError> {
+            const STALE_READS: usize = 8;
+            let mut discarded = 0;
+            for _ in 0..STALE_READS {
+                let chunk = self.read_chunk()?;
+                if chunk.is_empty() {
+                    break;
+                }
+                discarded += chunk.len();
+            }
+            Ok(discarded)
+        }
+    }
+
+    impl Link for K3scLink {
+        fn transact(&mut self, request: &[u8], timeout: Duration) -> Result<Vec<u8>, LinkError> {
+            self.discard_stale()?;
+            std::thread::sleep(Duration::from_millis(5));
+            let mut buf = self.out_ep.allocate(request.len());
+            buf.extend_from_slice(request);
+            let done = self.out_ep.transfer_blocking(buf, USB_TIMEOUT);
+            done.status.map_err(usb)?;
+            if done.actual_len != request.len() {
+                return Err(LinkError::Usb("incomplete USB send".into()));
+            }
+            assemble_frame(|| self.read_chunk(), timeout)
+        }
+
+        fn describe(&self) -> String {
+            self.label.clone()
+        }
+    }
+}
