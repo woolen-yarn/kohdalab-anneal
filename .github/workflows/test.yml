@@ -22,8 +22,7 @@ jobs:
       fail-fast: false
       matrix:
         # ubuntu-22.04 is the oldest Linux the DEB/tar.gz packages support.
-        # Windows is not supported: the furnace's USB bridge has no WinUSB driver.
-        os: [ubuntu-22.04, macos-15]
+        os: [ubuntu-22.04, macos-15, windows-2025]
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.0
@@ -32,6 +31,14 @@ jobs:
       - name: Linux GUI dependencies
         if: runner.os == 'Linux'
         uses: ./.github/actions/linux-gui-deps
+      - name: Locate Windows resource compiler
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $rc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\rc.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $rc) { throw 'Windows SDK resource compiler not found' }
+          "RC=$($rc.FullName)" >> $env:GITHUB_ENV
       - name: Check formatting
         run: cargo fmt --all --check
       - name: Clippy
@@ -41,7 +48,7 @@ jobs:
         run: cargo test --locked
       - name: Test Python control SDK
         working-directory: bindings/control
-        run: python3 -m unittest -v test_control
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -m unittest -v test_control
 
   # Builds the locked dependency graph with the declared rust-version
   # instead of the pinned rust-toolchain.toml release.

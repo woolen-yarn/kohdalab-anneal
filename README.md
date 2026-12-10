@@ -73,7 +73,7 @@ Windows には対応していません。
 | Run and Stop | Tested at low temperature with the lamp HEAT switch off |
 | Auto-stop, Hold/Resume, long logging, program switching before Run | Simulation only |
 | MILA-3000 | Not supported yet (planned for 1.0) |
-| Windows | Not supported (the bridge needs a WinUSB driver) |
+| Windows 10/11 x64 with the WinUSB driver | Not yet tested on the furnace; simulation and CLI tested in CI |
 
 Confirmed controller settings on our unit: unit 01, 9600 bit/s 7E2, K
 thermocouple, °C with one decimal, 16 programs × 16 segments, time unit mm.ss,
@@ -81,7 +81,7 @@ thermocouple, °C with one decimal, 16 programs × 16 segments, time unit mm.ss,
 than mm.ss are implemented but not tested on hardware.
 
 実機での確認は1台（2026-12-10、Ubuntu 24.04）です。自動停止・Hold・長時間の記録・Run 前の
-プログラム切り替えは、シミュレーションでのみ確認しています。Windows には対応していません。
+プログラム切り替えは、シミュレーションでのみ確認しています。Windows での実機接続はまだ確認していません。
 
 ## Build / ビルド
 
@@ -99,6 +99,29 @@ once to use the bridge without `sudo` (the DEB does this for you):
 sudo cp packaging/99-kohdalab-anneal.rules /etc/udev/rules.d/
 sudo udevadm control --reload && sudo udevadm trigger
 ```
+
+## Windows
+
+The rear-USB bridge must use the **WinUSB** driver; Windows does not assign
+it by itself. Do this once per PC, as an administrator:
+
+1. Connect the furnace USB and turn the furnace on.
+2. Run `kohdalab-anneal-cli usb`. It lists the bridge (`0590:001C`) and its
+   driver without opening it.
+3. If the driver is not `WinUSB`, open [Zadig](https://zadig.akeo.ie/),
+   choose *Options → List All Devices*, select **USB-RS485 Converter**
+   (`0590 001C`), choose **WinUSB** and press *Replace Driver* (or *Install
+   Driver*).
+4. Run `kohdalab-anneal-cli usb` again: the line ends with `ready`.
+
+Software that used the OMRON driver for this bridge cannot use it after the
+change; to undo, uninstall the device in Device Manager with its driver.
+Settings are stored in `%USERPROFILE%\.config\kohdalab-anneal\settings.json`,
+logs and recipes in `%USERPROFILE%\Documents\KohdaLab Anneal\`.
+
+背面 USB の変換器には **WinUSB** ドライバーが必要です（PC ごとに一度だけ、管理者で設定）。
+`kohdalab-anneal-cli usb` で変換器とドライバーを確認し、WinUSB でなければ Zadig で
+**USB-RS485 Converter**（`0590 001C`）に WinUSB を割り当ててください。
 
 ## Quick start / はじめに
 

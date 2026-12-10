@@ -33,6 +33,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// List MILA-5000 USB bridges and their drivers; opens nothing.
+    Usb,
     /// Show model, configuration and current state.
     Info,
     /// Print live values as CSV (optionally also to a file).
@@ -96,16 +98,10 @@ fn open(cli: &Cli) -> Result<Client, String> {
     Ok(Client::new(link, cli.node))
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn open_usb() -> Result<Box<dyn Link>, String> {
     kohdalab_anneal::transport::K3scLink::open()
         .map(|l| Box::new(l) as Box<dyn Link>)
         .map_err(|e| e.to_string())
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn open_usb() -> Result<Box<dyn Link>, String> {
-    Err("direct USB access is supported on Linux and macOS only".into())
 }
 
 fn require_yes(yes: bool, what: &str) -> Result<(), String> {
@@ -127,7 +123,35 @@ fn main() {
     }
 }
 
+fn list_usb() -> Result<(), String> {
+    let bridges = kohdalab_anneal::transport::list_bridges().map_err(|e| e.to_string())?;
+    if bridges.is_empty() {
+        println!("no USB-RS485 bridge (0590:001C) found; check the cable and the furnace power");
+    }
+    for b in &bridges {
+        println!(
+            "0590:001C  {}  {}  serial {}  driver {}  {}",
+            b.location,
+            b.product.as_deref().unwrap_or("-"),
+            b.serial.as_deref().unwrap_or("-"),
+            b.driver.as_deref().unwrap_or("-"),
+            if b.driver_usable() {
+                "ready".to_owned()
+            } else {
+                format!(
+                    "not usable: {}",
+                    kohdalab_anneal::transport::WINDOWS_DRIVER_HINT
+                )
+            }
+        );
+    }
+    Ok(())
+}
+
 fn run(cli: &Cli, offset: UtcOffset) -> Result<(), String> {
+    if matches!(cli.command, Command::Usb) {
+        return list_usb();
+    }
     let mut c = open(cli)?;
     let info = e5ar::read_info(&mut c).map_err(|e| e.to_string())?;
     let now = || {
@@ -137,6 +161,7 @@ fn run(cli: &Cli, offset: UtcOffset) -> Result<(), String> {
             .unwrap_or_default()
     };
     match &cli.command {
+        Command::Usb => unreachable!("handled before opening the link"),
         Command::Info => {
             let s = monitor::poll(&mut c, &info, 0.0, now()).map_err(|e| e.to_string())?;
             println!("link       {}", c.describe());

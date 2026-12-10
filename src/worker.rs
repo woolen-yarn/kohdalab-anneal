@@ -721,16 +721,10 @@ impl Worker {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn open_usb() -> Result<Box<dyn Link>, String> {
     crate::transport::K3scLink::open()
         .map(|l| Box::new(l) as Box<dyn Link>)
         .map_err(|e| e.to_string())
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn open_usb() -> Result<Box<dyn Link>, String> {
-    Err("direct USB access is supported on Linux and macOS only".into())
 }
 
 #[cfg(test)]

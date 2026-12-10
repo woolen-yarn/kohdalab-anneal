@@ -3,7 +3,9 @@
 GUI: start `--simulate --gui-api` with a temporary home, then through the Python
 SDK connect to the simulator, load a recipe, write it to program 13 (written,
 read back and compared), disconnect and release. No Run is sent.
-CLI: `--sim info` must report the simulated controller.
+CLI: `--sim info` must report the simulated controller, and `usb` must list
+bridges without opening any. `--headless` (Windows runners have no OpenGL 2
+context) runs only the CLI checks, plus a simulated write, read-back and load.
 """
 
 import argparse
@@ -83,19 +85,43 @@ def gui(binary: Path) -> None:
                         process.wait(timeout=5)
 
 
+def run_cli(binary: Path, *args: str) -> str:
+    done = subprocess.run([str(binary.resolve()), *args], check=True, timeout=60,
+                          capture_output=True, text=True, encoding="utf-8")
+    print(done.stdout + done.stderr)
+    return done.stdout + done.stderr
+
+
 def cli(binary: Path) -> None:
-    out = subprocess.run([str(binary.resolve()), "--sim", "info"], check=True, timeout=60,
-                         capture_output=True, text=True).stdout
-    print(out)
-    if "simulation" not in out.lower():
+    if "simulation" not in run_cli(binary, "--sim", "info").lower():
         raise RuntimeError("CLI did not report the simulator")
+    run_cli(binary, "usb")
+
+
+def cli_write(binary: Path) -> None:
+    import json
+    with tempfile.TemporaryDirectory(prefix="kohdalab-anneal-cli-") as work:
+        recipe = Path(work) / "smoke.anneal.json"
+        recipe.write_text(json.dumps({"format": "kohdalab-anneal-recipe", "version": 1, "unit": "\u00b0C",
+                                      "recipe": {"name": RECIPE["name"], "segments": [
+                                          {"sp": s["sp"], "time_s": s["time_s"]} for s in RECIPE["segments"]]}}),
+                          encoding="utf-8")
+        if "written and verified" not in run_cli(binary, "--sim", "write", "13", str(recipe), "--yes"):
+            raise RuntimeError("simulated write was not verified")
+        loaded = Path(work) / "loaded.anneal.json"
+        run_cli(binary, "--sim", "load", "13", "--out", str(loaded))
+        json.loads(loaded.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("gui", type=Path, help="packaged kohdalab-anneal")
     parser.add_argument("cli", type=Path, help="packaged kohdalab-anneal-cli")
+    parser.add_argument("--headless", action="store_true", help="CLI checks only (no GUI)")
     args = parser.parse_args()
     cli(args.cli)
-    gui(args.gui)
+    if args.headless:
+        cli_write(args.cli)
+    else:
+        gui(args.gui)
     print("package smoke passed")

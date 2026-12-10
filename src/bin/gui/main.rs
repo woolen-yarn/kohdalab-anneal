@@ -1,3 +1,4 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 //! KohdaLab Anneal desktop app.
 
 mod control;
@@ -114,12 +115,13 @@ struct Prefs {
     program: u8,
 }
 
+/// The user's home: `HOME`, or `USERPROFILE` on Windows.
+fn home() -> PathBuf {
+    kohdalab_control_protocol::paths::home_directory().unwrap_or_else(|_| PathBuf::from("."))
+}
+
 fn documents() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Documents")
-        .join("KohdaLab Anneal")
+    home().join("Documents").join("KohdaLab Anneal")
 }
 
 impl Default for Prefs {
@@ -140,9 +142,9 @@ impl Default for Prefs {
 
 fn prefs_path() -> PathBuf {
     let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|p| !p.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .unwrap_or_else(|| PathBuf::from("."));
+        .unwrap_or_else(|| home().join(".config"));
     base.join("kohdalab-anneal").join("settings.json")
 }
 

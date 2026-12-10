@@ -20,11 +20,13 @@ def stage(release_dir: Path, output: Path, target: str) -> None:
         cwd=ROOT,
     ))
     output.mkdir(parents=True)
+    suffix = ".exe" if "windows" in target else ""
     for name in BINARIES:
-        shutil.copy2(release_dir / name, output / name)
+        shutil.copy2(release_dir / f"{name}{suffix}", output / f"{name}{suffix}")
     for name in DOCS:
         shutil.copyfile(ROOT / name, output / name)
-    shutil.copyfile(ROOT / "packaging" / "99-kohdalab-anneal.rules", output / "99-kohdalab-anneal.rules")
+    if "linux" in target or "apple" in target:
+        shutil.copyfile(ROOT / "packaging" / "99-kohdalab-anneal.rules", output / "99-kohdalab-anneal.rules")
     shutil.copyfile(ROOT / "assets" / "icon.png", output / "icon.png")
     sdk = output / "bindings" / "control"
     sdk.mkdir(parents=True)

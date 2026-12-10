@@ -83,10 +83,12 @@ pub fn assemble_frame(
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use k3sc::K3scLink;
+pub use k3sc::{BridgeInfo, K3scLink, list_bridges};
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// On Windows, nusb opens only devices bound to the WinUSB driver.
+pub const WINDOWS_DRIVER_HINT: &str = "assign the WinUSB driver to the USB-RS485 Converter \
+(0590:001C) once, e.g. with Zadig; see README, Windows";
+
 mod k3sc {
     use super::*;
     use nusb::MaybeFuture;
@@ -111,6 +113,50 @@ mod k3sc {
         LinkError::Usb(e.to_string())
     }
 
+    /// A MILA-5000 bridge seen on the bus, for diagnostics (`kohdalab-anneal-cli usb`).
+    #[derive(Debug, Clone)]
+    pub struct BridgeInfo {
+        pub location: String,
+        pub product: Option<String>,
+        pub serial: Option<String>,
+        /// The driver bound to the whole device (Windows only).
+        pub driver: Option<String>,
+    }
+
+    impl BridgeInfo {
+        fn from(info: &nusb::DeviceInfo) -> Self {
+            #[cfg(windows)]
+            let driver = info.driver().map(str::to_owned);
+            #[cfg(not(windows))]
+            let driver = None;
+            Self {
+                location: format!("bus {} addr {:03}", info.bus_id(), info.device_address()),
+                product: info.product_string().map(str::to_owned),
+                serial: info.serial_number().map(str::to_owned),
+                driver,
+            }
+        }
+
+        /// Whether nusb can open the device with this driver.
+        pub fn driver_usable(&self) -> bool {
+            !cfg!(windows)
+                || self
+                    .driver
+                    .as_deref()
+                    .is_some_and(|d| d.eq_ignore_ascii_case("winusb"))
+        }
+    }
+
+    /// Every connected 0590:001C bridge.
+    pub fn list_bridges() -> Result<Vec<BridgeInfo>, LinkError> {
+        Ok(nusb::list_devices()
+            .wait()
+            .map_err(usb)?
+            .filter(|d| d.vendor_id() == K3SC_VENDOR && d.product_id() == K3SC_PRODUCT)
+            .map(|d| BridgeInfo::from(&d))
+            .collect())
+    }
+
     impl K3scLink {
         pub fn open() -> Result<Self, LinkError> {
             let found: Vec<_> = nusb::list_devices()
@@ -123,22 +169,38 @@ mod k3sc {
                 1 => &found[0],
                 n => return Err(LinkError::Ambiguous(n)),
             };
+            let bridge = BridgeInfo::from(info);
+            if !bridge.driver_usable() {
+                return Err(LinkError::Usb(format!(
+                    "the bridge uses the {} driver; {WINDOWS_DRIVER_HINT}",
+                    bridge.driver.as_deref().unwrap_or("(no)")
+                )));
+            }
             let label = format!(
-                "USB bus {} addr {:03} · {}",
-                info.bus_id(),
-                info.device_address(),
-                info.product_string().unwrap_or("USB-RS485 Converter")
+                "USB {} · {}",
+                bridge.location,
+                bridge.product.as_deref().unwrap_or("USB-RS485 Converter")
             );
+            let windows_hint = |e: nusb::Error| {
+                if cfg!(windows) {
+                    LinkError::Usb(format!("{e}; {WINDOWS_DRIVER_HINT}"))
+                } else {
+                    usb(e)
+                }
+            };
             let device = info.open().wait().map_err(|e| {
-                if e.kind() == nusb::ErrorKind::PermissionDenied {
+                if e.kind() == nusb::ErrorKind::PermissionDenied && cfg!(target_os = "linux") {
                     LinkError::Usb(
                         "permission denied; install packaging/99-kohdalab-anneal.rules".into(),
                     )
                 } else {
-                    usb(e)
+                    windows_hint(e)
                 }
             })?;
-            let interface = device.detach_and_claim_interface(0).wait().map_err(usb)?;
+            let interface = device
+                .detach_and_claim_interface(0)
+                .wait()
+                .map_err(windows_hint)?;
             let out_ep = interface.endpoint::<Interrupt, Out>(EP_OUT).map_err(usb)?;
             let in_ep = interface.endpoint::<Interrupt, In>(EP_IN).map_err(usb)?;
             let mut link = Self {

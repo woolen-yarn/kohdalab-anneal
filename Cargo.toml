@@ -1,6 +1,6 @@
 [package]
 name = "kohdalab-anneal"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.92"
 description = "KohdaLab desktop controller for the ULVAC-RIKO MILA-5000 lamp annealing furnace (OMRON E5AR-T)"
@@ -9,6 +9,7 @@ readme = "README.md"
 keywords = ["furnace", "annealing", "e5ar", "compoway", "instrument-control"]
 categories = ["science", "hardware-support"]
 default-run = "kohdalab-anneal"
+build = "build.rs"
 
 [features]
 default = ["gui"]
@@ -25,8 +26,6 @@ image = { version = "0.25", optional = true, default-features = false, features 
 kohdalab-control-protocol = { path = "vendor/kohdalab-control-protocol", optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
 tempfile = { version = "3", optional = true }
-
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 nusb = "0.2.7"
 
 [dev-dependencies]

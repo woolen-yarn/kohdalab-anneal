@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0 — unreleased
+
+- Windows x64: Setup and portable ZIP. The furnace bridge needs the WinUSB driver, assigned once (for example with Zadig); the app explains this when another driver is bound. / Windows 版（Setup・ZIP）。炉の USB には WinUSB ドライバーの割り当てが必要です。
+- `kohdalab-anneal-cli usb` lists the furnace bridges and, on Windows, their drivers without opening them. / 炉の USB 変換器とドライバーを一覧する `usb` コマンド。
+- Settings, logs and recipes use `USERPROFILE` when `HOME` is not set (Windows). / Windows ではユーザーフォルダーに保存します。
+
 ## 0.1.0 — 2026-12-10
 
 First public preview. MILA-3000 is not supported yet; 1.0 will follow once it is. / 最初の公開プレビュー版です。MILA-3000 には未対応で、対応後に 1.0 とします。

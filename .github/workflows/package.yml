@@ -14,6 +14,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
           - os: macos-15
             target: aarch64-apple-darwin
           - os: ubuntu-22.04
@@ -32,6 +34,14 @@ jobs:
       - name: Linux GUI dependencies
         if: runner.os == 'Linux'
         uses: ./.github/actions/linux-gui-deps
+      - name: Locate Windows resource compiler
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $rc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\rc.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $rc) { throw 'Windows SDK resource compiler not found' }
+          "RC=$($rc.FullName)" >> $env:GITHUB_ENV
       - name: Build release and stage the payload
         shell: bash
         run: |
@@ -41,7 +51,39 @@ jobs:
           python packaging/prepare_payload.py "target/$TARGET/release" payload --target "$TARGET"
           version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
           echo "ANNEAL_VERSION=$version" >> "$GITHUB_ENV"
+      # The hosted Windows runner has no OpenGL 2 context: the GUI is not
+      # started there; the CLI checks simulate a write, read-back and load.
+      - name: Build and validate Windows portable and Setup (simulation only)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory dist, portable | Out-Null
+          $name = "kohdalab-anneal-$env:ANNEAL_VERSION-windows-x64"
+          $setup = Join-Path $PWD "dist\KohdaLab-Anneal-$env:ANNEAL_VERSION-Setup.exe"
+          Compress-Archive -Path 'payload\*' -DestinationPath "dist\$name-portable.zip"
+          Expand-Archive "dist\$name-portable.zip" portable
+          python packaging/smoke.py portable/kohdalab-anneal.exe portable/kohdalab-anneal-cli.exe --headless
+          if ($LASTEXITCODE) { throw 'Portable smoke failed' }
+          python packaging/fetch_nsis.py --output "$env:RUNNER_TEMP/anneal-nsis"
+          if ($LASTEXITCODE) { throw 'NSIS fetch failed' }
+          & "$env:RUNNER_TEMP/anneal-nsis/nsis-3.12/Bin/makensis.exe" "/DVERSION=$env:ANNEAL_VERSION" "/DOUTPUT=$setup" "/DPAYLOAD=$PWD\payload" packaging/setup.nsi
+          if ($LASTEXITCODE) { throw 'Setup build failed' }
+          $installed = Join-Path $env:ProgramFiles 'Kohdalab\KohdaLab Anneal'
+          $process = Start-Process $setup -ArgumentList '/S' -Wait -PassThru
+          if ($process.ExitCode) { throw 'Setup installation failed' }
+          foreach ($exe in 'kohdalab-anneal.exe', 'kohdalab-anneal-cli.exe') {
+            if ((Get-FileHash "$installed\$exe").Hash -ne (Get-FileHash "portable\$exe").Hash) { throw "Setup $exe differs from portable" }
+          }
+          if (!(Test-Path "$installed\bindings\control\kohdalab_control.py")) { throw 'SDK missing from Setup' }
+          python packaging/smoke.py "$installed\kohdalab-anneal.exe" "$installed\kohdalab-anneal-cli.exe" --headless
+          if ($LASTEXITCODE) { throw 'Installed smoke failed' }
+          $process = Start-Process "$installed\Uninstall KohdaLab Anneal.exe" -ArgumentList '/S' -Wait -PassThru
+          if ($process.ExitCode) { throw 'Uninstaller failed' }
+          Start-Sleep -Seconds 3
+          if (Test-Path "$installed\kohdalab-anneal.exe") { throw 'Uninstaller left the app' }
       - name: Build and validate packages (simulation only)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
