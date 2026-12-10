@@ -58,6 +58,7 @@ jobs:
         uses: ./.github/actions/linux-gui-deps
       - name: Check with the declared rust-version
         run: |
-          msrv=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["rust-version"])')
+          msrv=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          test -n "$msrv"
           rustup toolchain install "$msrv" --profile minimal
           cargo "+$msrv" check --locked --all-targets
