@@ -120,8 +120,25 @@ fn home() -> PathBuf {
     kohdalab_control_protocol::paths::home_directory().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-fn documents() -> PathBuf {
+/// `~/.kohdalab/anneal`, as in the other KohdaLab apps (`%USERPROFILE%` on Windows).
+fn app_root() -> PathBuf {
+    kohdalab_control_protocol::paths::AppPaths::for_app("anneal")
+        .map(|p| p.root().to_path_buf())
+        .unwrap_or_else(|_| home().join(".kohdalab").join("anneal"))
+}
+
+/// Where 0.1.0 kept logs and recipes by default.
+fn legacy_documents() -> PathBuf {
     home().join("Documents").join("KohdaLab Anneal")
+}
+
+/// Where 0.1.0 kept its settings.
+fn legacy_prefs_path() -> PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join(".config"));
+    base.join("kohdalab-anneal").join("settings.json")
 }
 
 impl Default for Prefs {
@@ -133,27 +150,50 @@ impl Default for Prefs {
             interval_s: 1.0,
             max_sp: 1000.0,
             auto_reset: true,
-            log_dir: documents().join("logs"),
-            recipe_dir: documents().join("recipes"),
+            log_dir: app_root().join("results"),
+            recipe_dir: app_root().join("recipes"),
             program: 1,
         }
     }
 }
 
 fn prefs_path() -> PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home().join(".config"));
-    base.join("kohdalab-anneal").join("settings.json")
+    app_root().join("config").join("config.json")
 }
 
 impl Prefs {
+    fn read(path: &Path) -> Option<Self> {
+        serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+    }
+
+    /// Settings from `~/.kohdalab/anneal/config/config.json`. When that file
+    /// does not exist yet, 0.1.0 settings are imported once and saved there;
+    /// the old file and the old log and recipe folders are left as they are.
     fn load() -> Self {
-        std::fs::read_to_string(prefs_path())
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+        let path = prefs_path();
+        if path.exists() {
+            return Self::read(&path).unwrap_or_default();
+        }
+        match Self::read(&legacy_prefs_path()) {
+            Some(old) => {
+                let prefs = old.migrated(&legacy_documents(), &Self::default());
+                prefs.save();
+                prefs
+            }
+            None => Self::default(),
+        }
+    }
+
+    /// Folders still at their 0.1.0 defaults move to the new defaults;
+    /// folders the user chose stay.
+    fn migrated(mut self, old_documents: &Path, defaults: &Self) -> Self {
+        if self.log_dir == old_documents.join("logs") {
+            self.log_dir = defaults.log_dir.clone();
+        }
+        if self.recipe_dir == old_documents.join("recipes") {
+            self.recipe_dir = defaults.recipe_dir.clone();
+        }
+        self
     }
 
     /// Write atomically: a temporary file in the same folder, then rename.
@@ -3503,6 +3543,29 @@ fn app_icon() -> egui::IconData {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn legacy_default_folders_move_custom_ones_stay() {
+        let old = std::path::Path::new("/home/lab/Documents/KohdaLab Anneal");
+        let defaults = super::Prefs {
+            log_dir: "/home/lab/.kohdalab/anneal/results".into(),
+            recipe_dir: "/home/lab/.kohdalab/anneal/recipes".into(),
+            ..super::Prefs::default()
+        };
+        let imported = super::Prefs {
+            log_dir: old.join("logs"),
+            recipe_dir: "/data/recipes".into(),
+            max_sp: 600.0,
+            ..super::Prefs::default()
+        }
+        .migrated(old, &defaults);
+        assert_eq!(imported.log_dir, defaults.log_dir);
+        assert_eq!(
+            imported.recipe_dir,
+            std::path::PathBuf::from("/data/recipes")
+        );
+        assert_eq!(imported.max_sp, 600.0);
+    }
+
     #[test]
     fn embedded_icon_decodes() {
         let icon = super::app_icon();

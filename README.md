@@ -116,8 +116,8 @@ it by itself. Do this once per PC, as an administrator:
 
 Software that used the OMRON driver for this bridge cannot use it after the
 change; to undo, uninstall the device in Device Manager with its driver.
-Settings are stored in `%USERPROFILE%\.config\kohdalab-anneal\settings.json`,
-logs and recipes in `%USERPROFILE%\Documents\KohdaLab Anneal\`.
+Settings, logs and recipes are kept under `%USERPROFILE%\.kohdalab\anneal\`
+(see [Settings](#settings--設定)).
 
 背面 USB の変換器には **WinUSB** ドライバーが必要です（PC ごとに一度だけ、管理者で設定）。
 `kohdalab-anneal-cli usb` で変換器とドライバーを確認し、WinUSB でなければ Zadig で
@@ -179,12 +179,26 @@ kohdalab-anneal-cli control reset --yes
 
 ## Settings / 設定
 
-Settings are stored in `$XDG_CONFIG_HOME/kohdalab-anneal/settings.json`
-(default `~/.config/kohdalab-anneal/settings.json`, also on macOS). Logs and
-recipes default to `~/Documents/KohdaLab Anneal/`. The app does not connect to
-the furnace until you press Connect.
+Like the other KohdaLab apps, Anneal keeps its files under `~/.kohdalab/anneal/`
+(`%USERPROFILE%\.kohdalab\anneal\` on Windows):
 
-設定は `~/.config/kohdalab-anneal/settings.json` に保存します。起動しただけでは炉に接続しません。
+| Path | Contents |
+| --- | --- |
+| `config/config.json` | Settings |
+| `results/` | CSV logs (default; change under *Config*) |
+| `recipes/` | Recipe files (default; change under *Config*) |
+| `run/` | GUI API descriptor while `--gui-api` runs |
+
+The standard install locations are `C:\Program Files\Kohdalab\KohdaLab Anneal`,
+`/Applications/KohdaLab Anneal.app` and `/usr/bin` (DEB). On first start, 0.2.0
+imports 0.1.0 settings from `~/.config/kohdalab-anneal/settings.json` once;
+log and recipe folders left at the 0.1.0 defaults (`~/Documents/KohdaLab Anneal/`)
+move to the new defaults, and the old files and folders are kept as they are.
+The app does not connect to the furnace until you press Connect.
+
+他の KohdaLab アプリと同じく、設定・記録・レシピは `~/.kohdalab/anneal/`（Windows は
+`%USERPROFILE%\.kohdalab\anneal\`）に保存します。0.1.0 の設定は初回だけ読み込み、古いファイルは
+そのまま残します。起動しただけでは炉に接続しません。
 
 ## External control / 外部制御
 

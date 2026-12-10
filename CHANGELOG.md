@@ -4,7 +4,7 @@
 
 - Windows x64: Setup and portable ZIP. The furnace bridge needs the WinUSB driver, assigned once (for example with Zadig); the app explains this when another driver is bound. / Windows 版（Setup・ZIP）。炉の USB には WinUSB ドライバーの割り当てが必要です。
 - `kohdalab-anneal-cli usb` lists the furnace bridges and, on Windows, their drivers without opening them. / 炉の USB 変換器とドライバーを一覧する `usb` コマンド。
-- Settings, logs and recipes use `USERPROFILE` when `HOME` is not set (Windows). / Windows ではユーザーフォルダーに保存します。
+- Settings, CSV logs and recipes now live under `~/.kohdalab/anneal/` (`config/config.json`, `results/`, `recipes/`), as in the other KohdaLab apps; `%USERPROFILE%` on Windows. 0.1.0 settings are imported once and the old files are kept. / 設定・記録・レシピの保存先を他の KohdaLab と同じ `~/.kohdalab/anneal/` にしました。0.1.0 の設定は初回に読み込み、古いファイルは残します。
 
 ## 0.1.0 — 2026-12-10
 
