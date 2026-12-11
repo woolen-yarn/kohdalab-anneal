@@ -4,6 +4,7 @@
 pub mod client;
 pub mod compoway;
 pub mod e5ar;
+pub mod es100;
 pub mod logger;
 pub mod monitor;
 pub mod recipe_file;

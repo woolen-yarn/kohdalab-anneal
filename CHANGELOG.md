@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `kohdalab-anneal-cli serial es100 echo|status|monitor|program` and `serial es100-scan`: read-only OMRON ES100 (MILA-3000) queries in the H072 frame format (`@`, unit, `FB0`, command, XOR FCS, `*` CR) — echo test, controller status, SP/PV/MV and program progress, with the replies decoded; the scan tries the echo test at each baud rate, format and unit number. Nothing writes to the controller. / MILA-3000（ES100）の読み取り専用コマンドと通信条件の探索。
 - `kohdalab-anneal-cli serial list | loopback | send | listen`: RS-232C diagnostics for bringing up the MILA-3000 front port through a USB-serial adapter. It sends only the frame you type (`<STX>`, `<ETX>`, `\xHH`, optional XOR block check) at the given baud and format (default 9600 8E2) and records the reply with timestamps; it knows no controller commands. / MILA-3000 の前面ポート接続確認用の RS-232C 診断コマンド（入力したバイト列だけを送り、応答を記録）。
 - Up to three furnaces in one window: a card per furnace with its live value and its own Stop, a selector above the centre panels, log lines tagged with the furnace, one CSV per furnace. Emergency stop acts on the selected furnace. Each furnace's bridge is chosen by USB port (`--port` in the CLI). / 1つの画面で最大3台の炉を扱えます。非常停止は選択中の炉のみ。
 - Furnace labels, collapsible furnace cards and Settings, and a Single / Side by side layout that shows up to three run plots in columns. / 炉のラベル、カードの折りたたみ、プロットを最大3枚並べるレイアウト切り替え。

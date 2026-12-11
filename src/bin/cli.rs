@@ -127,6 +127,36 @@ enum SerialAction {
         #[command(flatten)]
         line: LineArgs,
     },
+    /// MILA-3000 (OMRON ES100) read-only queries: echo test, status,
+    /// monitor (SP, PV, MV) or program progress. Builds only these frames
+    /// (H072 command format); nothing here writes to the controller.
+    Es100 {
+        #[arg(value_parser = ["echo", "status", "monitor", "program"])]
+        query: String,
+        /// ES100 unit number (0–99).
+        #[arg(long, default_value_t = 0)]
+        unit: u8,
+        #[arg(long, default_value_t = 1.0)]
+        wait: f64,
+        /// Ask this many times (1 s apart).
+        #[arg(long, default_value_t = 1)]
+        repeat: u32,
+        #[command(flatten)]
+        line: LineArgs,
+    },
+    /// Find the ES100's line settings: the echo test at each baud rate
+    /// (9600, 19200, 4800, 2400, 1200), format (7E2, 8E2, 7O2, 8O2, 7N2,
+    /// 8N2) and unit number. Read-only.
+    Es100Scan {
+        /// Unit numbers to try, comma separated.
+        #[arg(long, default_value = "0,1")]
+        units: String,
+        /// Assert RTS and DTR.
+        #[arg(long)]
+        rts_dtr: bool,
+        #[arg(long)]
+        log: Option<PathBuf>,
+    },
     /// Only listen, recording whatever arrives.
     Listen {
         #[arg(long, default_value_t = 10.0)]
@@ -674,6 +704,102 @@ fn serial_tool(action: &SerialAction, port: Option<&str>, offset: UtcOffset) -> 
             }
             Ok(())
         }
+        SerialAction::Es100 {
+            query,
+            unit,
+            wait,
+            repeat,
+            line,
+        } => {
+            use kohdalab_anneal::es100;
+            let q = match query.as_str() {
+                "echo" => es100::Query::Echo,
+                "status" => es100::Query::Status,
+                "monitor" => es100::Query::Monitor,
+                _ => es100::Query::Program,
+            };
+            if *unit > 99 {
+                return Err("unit number is 0–99".into());
+            }
+            let (mut p, desc) = open_serial(port, line)?;
+            let mut log = SerialLog::new(line.log.as_ref(), offset)?;
+            log.line(
+                "--",
+                &format!("ES100 {} unit {unit:02} on {desc}", q.name()),
+            );
+            let bytes = es100::frame(*unit, q);
+            for i in 0..(*repeat).max(1) {
+                if i > 0 {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                p.clear(serialport::ClearBuffer::Input)
+                    .map_err(|e| e.to_string())?;
+                p.write_all(&bytes).map_err(|e| e.to_string())?;
+                p.flush().map_err(|e| e.to_string())?;
+                log.line("TX", &dump(&bytes));
+                let reply = read_reply(p.as_mut(), Duration::from_secs_f64(wait.max(0.05)));
+                if reply.is_empty() {
+                    log.line("RX", "(nothing)");
+                    continue;
+                }
+                log.line("RX", &dump(&reply));
+                log.line("==", &es100_verdict(q, &reply));
+            }
+            Ok(())
+        }
+        SerialAction::Es100Scan {
+            units,
+            rts_dtr,
+            log,
+        } => {
+            use kohdalab_anneal::es100;
+            let units: Vec<u8> = units
+                .split(',')
+                .map(|u| u.trim().parse::<u8>().ok().filter(|u| *u <= 99))
+                .collect::<Option<_>>()
+                .ok_or("--units: numbers 0–99, comma separated")?;
+            let mut out = SerialLog::new(log.as_ref(), offset)?;
+            let mut found = Vec::new();
+            for baud in [9600u32, 19200, 4800, 2400, 1200] {
+                for format in ["7E2", "8E2", "7O2", "8O2", "7N2", "8N2"] {
+                    let line = LineArgs {
+                        baud,
+                        format: format.into(),
+                        rts_dtr: *rts_dtr,
+                        log: None,
+                    };
+                    let (mut p, desc) = open_serial(port, &line)?;
+                    for &unit in &units {
+                        let bytes = es100::frame(unit, es100::Query::Echo);
+                        p.clear(serialport::ClearBuffer::All)
+                            .map_err(|e| e.to_string())?;
+                        p.write_all(&bytes).map_err(|e| e.to_string())?;
+                        p.flush().map_err(|e| e.to_string())?;
+                        let reply = read_reply(p.as_mut(), Duration::from_millis(700));
+                        let result = if reply.is_empty() {
+                            "(nothing)".to_string()
+                        } else {
+                            let verdict = es100_verdict(es100::Query::Echo, &reply);
+                            if verdict.starts_with("OK") {
+                                found.push(format!("{desc} unit {unit:02}"));
+                            }
+                            format!("{} → {verdict}", dump(&reply))
+                        };
+                        out.line("--", &format!("{desc} unit {unit:02}: {result}"));
+                    }
+                    drop(p);
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            if found.is_empty() {
+                out.line("==", "no setting answered the echo test");
+            } else {
+                for f in &found {
+                    out.line("==", &format!("answered: {f}"));
+                }
+            }
+            Ok(())
+        }
         SerialAction::Listen { seconds, line } => {
             let (mut p, desc) = open_serial(port, line)?;
             let mut log = SerialLog::new(line.log.as_ref(), offset)?;
@@ -686,5 +812,26 @@ fn serial_tool(action: &SerialAction, port: Option<&str>, offset: UtcOffset) -> 
             }
             Ok(())
         }
+    }
+}
+
+/// "OK: …" for a normal ES100 reply, otherwise what went wrong.
+fn es100_verdict(q: kohdalab_anneal::es100::Query, reply: &[u8]) -> String {
+    use kohdalab_anneal::es100::{describe, end_code_text, parse, response_code_text};
+    match parse(reply) {
+        Err(e) => format!("not an ES100 reply: {e}"),
+        Ok(r) if r.end_code != "00" => format!(
+            "unit {} end code {} ({})",
+            r.unit,
+            r.end_code,
+            end_code_text(&r.end_code)
+        ),
+        Ok(r) if r.response_code != "0000" => format!(
+            "unit {} response {} ({})",
+            r.unit,
+            r.response_code,
+            response_code_text(&r.response_code)
+        ),
+        Ok(r) => format!("OK unit {}: {}", r.unit, describe(q, &r.data)),
     }
 }
