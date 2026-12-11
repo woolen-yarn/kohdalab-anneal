@@ -91,6 +91,64 @@ enum Command {
         #[arg(long)]
         yes: bool,
     },
+    /// RS-232C diagnostics for a new controller port (the MILA-3000 front
+    /// port through a USB-serial adapter): list ports, check the adapter,
+    /// send a typed frame and record the reply. Sends only what you type;
+    /// it knows no controller commands. Give the port with --port.
+    Serial {
+        #[command(subcommand)]
+        action: SerialAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum SerialAction {
+    /// List serial ports (USB adapters with vendor:product).
+    List,
+    /// Adapter check, nothing connected: short TXD and RXD (D-sub 9 pins 2
+    /// and 3) and see the text come back.
+    Loopback {
+        #[command(flatten)]
+        line: LineArgs,
+    },
+    /// Send one frame and record the reply, e.g. "<STX>…<ETX>" --bcc.
+    /// <STX> <ETX> <CR> <LF> <ACK> <NAK> <ENQ> <EOT> and \xHH give control bytes.
+    Send {
+        frame: String,
+        /// Append the XOR block check of the bytes after STX through ETX.
+        #[arg(long)]
+        bcc: bool,
+        /// Seconds to wait for the reply.
+        #[arg(long, default_value_t = 1.0)]
+        wait: f64,
+        /// Send the frame this many times (1 s apart).
+        #[arg(long, default_value_t = 1)]
+        repeat: u32,
+        #[command(flatten)]
+        line: LineArgs,
+    },
+    /// Only listen, recording whatever arrives.
+    Listen {
+        #[arg(long, default_value_t = 10.0)]
+        seconds: f64,
+        #[command(flatten)]
+        line: LineArgs,
+    },
+}
+
+#[derive(clap::Args)]
+struct LineArgs {
+    #[arg(long, default_value_t = 9600)]
+    baud: u32,
+    /// Data bits, parity (N/E/O), stop bits.
+    #[arg(long, default_value = "8E2")]
+    format: String,
+    /// Assert RTS and DTR (off by default; some cables need them).
+    #[arg(long)]
+    rts_dtr: bool,
+    /// Also append every line to this file.
+    #[arg(long)]
+    log: Option<PathBuf>,
 }
 
 fn open(cli: &Cli) -> Result<Client, String> {
@@ -172,6 +230,9 @@ fn run(cli: &Cli, offset: UtcOffset) -> Result<(), String> {
     if matches!(cli.command, Command::Usb) {
         return list_usb();
     }
+    if let Command::Serial { action } = &cli.command {
+        return serial_tool(action, cli.port.as_deref(), offset);
+    }
     let mut c = open(cli)?;
     let info = e5ar::read_info(&mut c).map_err(|e| e.to_string())?;
     let now = || {
@@ -181,7 +242,9 @@ fn run(cli: &Cli, offset: UtcOffset) -> Result<(), String> {
             .unwrap_or_default()
     };
     match &cli.command {
-        Command::Usb => unreachable!("handled before opening the link"),
+        Command::Usb | Command::Serial { .. } => {
+            unreachable!("handled before opening the link")
+        }
         Command::Info => {
             let s = monitor::poll(&mut c, &info, 0.0, now()).map_err(|e| e.to_string())?;
             println!("link       {}", c.describe());
@@ -396,4 +459,232 @@ fn run(cli: &Cli, offset: UtcOffset) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Timestamped TX/RX lines to stdout and, with --log, to a file.
+struct SerialLog {
+    file: Option<std::fs::File>,
+    offset: UtcOffset,
+}
+
+impl SerialLog {
+    fn new(path: Option<&PathBuf>, offset: UtcOffset) -> Result<Self, String> {
+        let file = match path {
+            Some(p) => Some(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(p)
+                    .map_err(|e| format!("{}: {e}", p.display()))?,
+            ),
+            None => None,
+        };
+        Ok(Self { file, offset })
+    }
+
+    fn line(&mut self, kind: &str, text: &str) {
+        use std::io::Write;
+        let now = OffsetDateTime::now_utc().to_offset(self.offset);
+        let stamp = format!(
+            "{:02}:{:02}:{:02}.{:03}",
+            now.hour(),
+            now.minute(),
+            now.second(),
+            now.millisecond()
+        );
+        let line = format!("{stamp} {kind} {text}");
+        println!("{line}");
+        if let Some(f) = self.file.as_mut() {
+            let date = now.date();
+            let _ = writeln!(f, "{date} {line}");
+        }
+    }
+}
+
+fn open_serial(
+    port: Option<&str>,
+    line: &LineArgs,
+) -> Result<(Box<dyn serialport::SerialPort>, String), String> {
+    use kohdalab_anneal::serial_probe::Format;
+    use serialport::{DataBits, FlowControl, Parity, StopBits};
+    let name = port.ok_or("give the serial port with --port (see `serial list`)")?;
+    let f = Format::parse(&line.format)?;
+    let data_bits = match f.data_bits {
+        5 => DataBits::Five,
+        6 => DataBits::Six,
+        7 => DataBits::Seven,
+        _ => DataBits::Eight,
+    };
+    let parity = match f.parity {
+        'E' => Parity::Even,
+        'O' => Parity::Odd,
+        _ => Parity::None,
+    };
+    let stop_bits = if f.stop_bits == 2 {
+        StopBits::Two
+    } else {
+        StopBits::One
+    };
+    let mut p = serialport::new(name, line.baud)
+        .data_bits(data_bits)
+        .parity(parity)
+        .stop_bits(stop_bits)
+        .flow_control(FlowControl::None)
+        .timeout(Duration::from_millis(20))
+        .open()
+        .map_err(|e| {
+            let hint = if cfg!(target_os = "linux") {
+                " (permission denied: add the user to the dialout group, then log in again)"
+            } else {
+                ""
+            };
+            format!("{name}: {e}{hint}")
+        })?;
+    // Real adapters accept this; some virtual ports do not.
+    if let Err(e) = p
+        .write_request_to_send(line.rts_dtr)
+        .and_then(|_| p.write_data_terminal_ready(line.rts_dtr))
+    {
+        eprintln!("warning: {name}: could not set RTS/DTR: {e}");
+    }
+    let desc = format!(
+        "{name} {} {f} RTS/DTR {}",
+        line.baud,
+        if line.rts_dtr { "on" } else { "off" }
+    );
+    Ok((p, desc))
+}
+
+/// Read for up to `wait`, ending early 200 ms after the last byte.
+fn read_reply(p: &mut dyn serialport::SerialPort, wait: Duration) -> Vec<u8> {
+    let start = Instant::now();
+    let mut last = None;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 256];
+    while start.elapsed() < wait {
+        if last.is_some_and(|t: Instant| t.elapsed() > Duration::from_millis(200)) {
+            break;
+        }
+        match p.read(&mut buf) {
+            Ok(n) if n > 0 => {
+                out.extend_from_slice(&buf[..n]);
+                last = Some(Instant::now());
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn serial_tool(action: &SerialAction, port: Option<&str>, offset: UtcOffset) -> Result<(), String> {
+    use kohdalab_anneal::serial_probe::{dump, parse_frame, xor_bcc};
+    use std::io::Write;
+    match action {
+        SerialAction::List => {
+            let ports = serialport::available_ports().map_err(|e| e.to_string())?;
+            for p in &ports {
+                let kind = match &p.port_type {
+                    serialport::SerialPortType::UsbPort(u) => format!(
+                        "USB {:04X}:{:04X} {} {}",
+                        u.vid,
+                        u.pid,
+                        u.manufacturer.as_deref().unwrap_or(""),
+                        u.product.as_deref().unwrap_or("")
+                    ),
+                    serialport::SerialPortType::PciPort => "PCI".into(),
+                    serialport::SerialPortType::BluetoothPort => "Bluetooth".into(),
+                    serialport::SerialPortType::Unknown => String::new(),
+                };
+                println!("{}  {}", p.port_name, kind.trim());
+            }
+            if cfg!(target_os = "linux") {
+                // Without udev the list can miss USB adapters; show the nodes.
+                let mut nodes: Vec<String> = std::fs::read_dir("/dev")
+                    .map(|d| {
+                        d.filter_map(|e| e.ok())
+                            .map(|e| e.file_name().to_string_lossy().into_owned())
+                            .filter(|n| n.starts_with("ttyUSB") || n.starts_with("ttyACM"))
+                            .map(|n| format!("/dev/{n}"))
+                            .filter(|n| !ports.iter().any(|p| &p.port_name == n))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                nodes.sort();
+                for n in nodes {
+                    println!("{n}");
+                }
+            }
+            if ports.is_empty() {
+                println!("no serial ports found; plug in the USB-serial adapter");
+            }
+            Ok(())
+        }
+        SerialAction::Loopback { line } => {
+            let (mut p, desc) = open_serial(port, line)?;
+            let mut log = SerialLog::new(line.log.as_ref(), offset)?;
+            log.line("--", &format!("loopback on {desc}"));
+            let probe = b"KohdaLab loopback 0123456789\r";
+            p.clear(serialport::ClearBuffer::All)
+                .map_err(|e| e.to_string())?;
+            p.write_all(probe).map_err(|e| e.to_string())?;
+            p.flush().map_err(|e| e.to_string())?;
+            log.line("TX", &dump(probe));
+            let reply = read_reply(p.as_mut(), Duration::from_millis(800));
+            log.line("RX", &dump(&reply));
+            let verdict = if reply == probe {
+                "OK: the adapter sends and receives at these settings"
+            } else if reply.is_empty() {
+                "NO ECHO: check the TXD-RXD short (pins 2 and 3) and the port"
+            } else {
+                "MISMATCH: bytes came back changed; check the settings and the adapter"
+            };
+            log.line("--", verdict);
+            Ok(())
+        }
+        SerialAction::Send {
+            frame,
+            bcc,
+            wait,
+            repeat,
+            line,
+        } => {
+            let mut bytes = parse_frame(frame)?;
+            if *bcc {
+                let b = xor_bcc(&bytes).ok_or("--bcc needs <STX> … <ETX> in the frame")?;
+                bytes.push(b);
+            }
+            let (mut p, desc) = open_serial(port, line)?;
+            let mut log = SerialLog::new(line.log.as_ref(), offset)?;
+            log.line("--", &format!("send on {desc}"));
+            for i in 0..(*repeat).max(1) {
+                if i > 0 {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                p.clear(serialport::ClearBuffer::Input)
+                    .map_err(|e| e.to_string())?;
+                p.write_all(&bytes).map_err(|e| e.to_string())?;
+                p.flush().map_err(|e| e.to_string())?;
+                log.line("TX", &dump(&bytes));
+                let reply = read_reply(p.as_mut(), Duration::from_secs_f64(wait.max(0.05)));
+                if reply.is_empty() {
+                    log.line("RX", "(nothing)");
+                } else {
+                    log.line("RX", &dump(&reply));
+                }
+            }
+            Ok(())
+        }
+        SerialAction::Listen { seconds, line } => {
+            let (mut p, desc) = open_serial(port, line)?;
+            let mut log = SerialLog::new(line.log.as_ref(), offset)?;
+            log.line("--", &format!("listen {seconds} s on {desc}"));
+            let reply = read_reply(p.as_mut(), Duration::from_secs_f64(seconds.max(0.1)));
+            if reply.is_empty() {
+                log.line("RX", "(nothing)");
+            } else {
+                log.line("RX", &dump(&reply));
+            }
+            Ok(())
+        }
+    }
 }

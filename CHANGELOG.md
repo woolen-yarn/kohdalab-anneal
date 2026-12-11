@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `kohdalab-anneal-cli serial list | loopback | send | listen`: RS-232C diagnostics for bringing up the MILA-3000 front port through a USB-serial adapter. It sends only the frame you type (`<STX>`, `<ETX>`, `\xHH`, optional XOR block check) at the given baud and format (default 9600 8E2) and records the reply with timestamps; it knows no controller commands. / MILA-3000 の前面ポート接続確認用の RS-232C 診断コマンド（入力したバイト列だけを送り、応答を記録）。
 - Up to three furnaces in one window: a card per furnace with its live value and its own Stop, a selector above the centre panels, log lines tagged with the furnace, one CSV per furnace. Emergency stop acts on the selected furnace. Each furnace's bridge is chosen by USB port (`--port` in the CLI). / 1つの画面で最大3台の炉を扱えます。非常停止は選択中の炉のみ。
 - Furnace labels, collapsible furnace cards and Settings, and a Single / Side by side layout that shows up to three run plots in columns. / 炉のラベル、カードの折りたたみ、プロットを最大3枚並べるレイアウト切り替え。
 - **View: Full | Monitor** (top of the left rail). Monitor hides the centre and shows one column per furnace: live value, plot, SP/MV, run progress (segment, time left, expected end) and Stop. Switching only changes the view; runs, logging and the controllers are untouched. The furnace card shows run progress in both views. / 中央パネルを隠す Monitor 表示。炉ごとに温度・グラフ・レシピ進行・Stop を並べます。切り替えで運転や記録は止まりません。

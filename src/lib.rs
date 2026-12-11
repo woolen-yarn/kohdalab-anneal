@@ -8,6 +8,7 @@ pub mod logger;
 pub mod monitor;
 pub mod recipe_file;
 pub mod safety;
+pub mod serial_probe;
 pub mod sim;
 pub mod transport;
 pub mod worker;
