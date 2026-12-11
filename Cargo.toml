@@ -27,6 +27,8 @@ kohdalab-control-protocol = { path = "vendor/kohdalab-control-protocol", optiona
 uuid = { version = "1", features = ["v4"], optional = true }
 tempfile = { version = "3", optional = true }
 nusb = "0.2.7"
+# Windows: the OMRON K3SC driver exposes the bridge as a virtual COM port.
+serialport = { version = "4.7", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"

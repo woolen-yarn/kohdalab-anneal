@@ -99,9 +99,7 @@ fn open(cli: &Cli) -> Result<Client, String> {
 }
 
 fn open_usb() -> Result<Box<dyn Link>, String> {
-    kohdalab_anneal::transport::K3scLink::open()
-        .map(|l| Box::new(l) as Box<dyn Link>)
-        .map_err(|e| e.to_string())
+    kohdalab_anneal::transport::open_rear_usb().map_err(|e| e.to_string())
 }
 
 fn require_yes(yes: bool, what: &str) -> Result<(), String> {
@@ -124,26 +122,43 @@ fn main() {
 }
 
 fn list_usb() -> Result<(), String> {
-    let bridges = kohdalab_anneal::transport::list_bridges().map_err(|e| e.to_string())?;
-    if bridges.is_empty() {
-        println!("no USB-RS485 bridge (0590:001C) found; check the cable and the furnace power");
+    use kohdalab_anneal::transport::{WINDOWS_DRIVER_HINT, list_bridges, omron_com_ports};
+    let com_ports = if cfg!(windows) {
+        omron_com_ports()
+    } else {
+        Vec::new()
+    };
+    for port in &com_ports {
+        println!("0590:001C  {port}  OMRON K3SC driver (virtual COM port)  ready");
     }
+    let bridges = list_bridges().map_err(|e| e.to_string())?;
     for b in &bridges {
+        let state = if b.driver_usable() {
+            "ready".to_owned()
+        } else if !com_ports.is_empty() {
+            "used through the COM port".to_owned()
+        } else {
+            format!("not usable: {WINDOWS_DRIVER_HINT}")
+        };
         println!(
-            "0590:001C  {}  {}  serial {}  driver {}  {}",
+            "0590:001C  {}  {}  serial {}  driver {}  {state}",
             b.location,
             b.product.as_deref().unwrap_or("-"),
             b.serial.as_deref().unwrap_or("-"),
             b.driver.as_deref().unwrap_or("-"),
-            if b.driver_usable() {
-                "ready".to_owned()
-            } else {
-                format!(
-                    "not usable: {}",
-                    kohdalab_anneal::transport::WINDOWS_DRIVER_HINT
-                )
-            }
         );
+    }
+    if com_ports.is_empty() && bridges.is_empty() {
+        if cfg!(windows) {
+            println!(
+                "no USB-RS485 bridge (0590:001C) found; check the cable and the furnace power. \
+If Device Manager lists it without a driver: {WINDOWS_DRIVER_HINT}"
+            );
+        } else {
+            println!(
+                "no USB-RS485 bridge (0590:001C) found; check the cable and the furnace power"
+            );
+        }
     }
     Ok(())
 }

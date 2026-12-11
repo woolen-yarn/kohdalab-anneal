@@ -20,6 +20,7 @@ pub enum LinkError {
     NotFound,
     Ambiguous(usize),
     Usb(String),
+    Serial(String),
     Timeout,
     Frame(compoway::FrameError),
 }
@@ -30,6 +31,7 @@ impl fmt::Display for LinkError {
             Self::NotFound => write!(f, "MILA-5000 USB bridge (0590:001C) not found"),
             Self::Ambiguous(n) => write!(f, "{n} USB bridges found; connect only one"),
             Self::Usb(e) => write!(f, "USB error: {e}"),
+            Self::Serial(e) => write!(f, "serial port error: {e}"),
             Self::Timeout => write!(f, "controller did not answer in time"),
             Self::Frame(e) => write!(f, "{e}"),
         }
@@ -84,10 +86,105 @@ pub fn assemble_frame(
 }
 
 pub use k3sc::{BridgeInfo, K3scLink, list_bridges};
+pub use serial::{SerialLink, omron_com_ports};
 
-/// On Windows, nusb opens only devices bound to the WinUSB driver.
-pub const WINDOWS_DRIVER_HINT: &str = "assign the WinUSB driver to the USB-RS485 Converter \
-(0590:001C) once, e.g. with Zadig; see README, Windows";
+/// On Windows the bridge needs a driver: OMRON's (a virtual COM port) or WinUSB.
+pub const WINDOWS_DRIVER_HINT: &str = "install the OMRON K3SC USB driver (k3scusb.inf, \
+shipped with CX-One), or assign WinUSB to the USB-RS485 Converter (0590:001C); see README, Windows";
+
+/// Open the MILA-5000 rear USB bridge.
+///
+/// On Windows a bridge bound to the OMRON K3SC driver appears as a virtual
+/// COM port and is used through it; otherwise the bridge is driven directly
+/// over USB (Linux and macOS need no driver, Windows needs WinUSB).
+pub fn open_rear_usb() -> Result<Box<dyn Link>, LinkError> {
+    if cfg!(windows) {
+        let ports = omron_com_ports();
+        match ports.len() {
+            0 => {}
+            1 => return Ok(Box::new(SerialLink::open(&ports[0])?)),
+            n => return Err(LinkError::Ambiguous(n)),
+        }
+    }
+    Ok(Box::new(K3scLink::open()?))
+}
+
+mod serial {
+    use super::*;
+    use serialport::{DataBits, Parity, SerialPortType, StopBits};
+    use std::io::{ErrorKind, Read, Write};
+
+    /// E5AR-T communication settings on the MILA-5000 (9600 bit/s, 7E2).
+    const BAUD: u32 = 9600;
+    const READ_TIMEOUT: Duration = Duration::from_millis(50);
+
+    /// The bridge through the OMRON K3SC virtual COM port driver.
+    pub struct SerialLink {
+        port: Box<dyn serialport::SerialPort>,
+        label: String,
+    }
+
+    fn serial<E: fmt::Display>(e: E) -> LinkError {
+        LinkError::Serial(e.to_string())
+    }
+
+    /// COM ports provided by the OMRON driver for a 0590:001C bridge.
+    pub fn omron_com_ports() -> Vec<String> {
+        let mut ports: Vec<String> = serialport::available_ports()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| {
+                matches!(&p.port_type, SerialPortType::UsbPort(u)
+                    if u.vid == K3SC_VENDOR && u.pid == K3SC_PRODUCT)
+            })
+            .map(|p| p.port_name)
+            .collect();
+        ports.sort();
+        ports.dedup();
+        ports
+    }
+
+    impl SerialLink {
+        pub fn open(name: &str) -> Result<Self, LinkError> {
+            let port = serialport::new(name, BAUD)
+                .data_bits(DataBits::Seven)
+                .parity(Parity::Even)
+                .stop_bits(StopBits::Two)
+                .flow_control(serialport::FlowControl::None)
+                .timeout(READ_TIMEOUT)
+                .open()
+                .map_err(|e| LinkError::Serial(format!("{name}: {e}")))?;
+            Ok(Self {
+                port,
+                label: format!("{name} · OMRON K3SC driver · 9600 7E2"),
+            })
+        }
+
+        fn read_chunk(&mut self) -> Result<Vec<u8>, LinkError> {
+            let mut buf = [0u8; 256];
+            match self.port.read(&mut buf) {
+                Ok(n) => Ok(buf[..n].to_vec()),
+                Err(e) if e.kind() == ErrorKind::TimedOut => Ok(Vec::new()),
+                Err(e) => Err(serial(e)),
+            }
+        }
+    }
+
+    impl Link for SerialLink {
+        fn transact(&mut self, request: &[u8], timeout: Duration) -> Result<Vec<u8>, LinkError> {
+            self.port
+                .clear(serialport::ClearBuffer::Input)
+                .map_err(serial)?;
+            self.port.write_all(request).map_err(serial)?;
+            self.port.flush().map_err(serial)?;
+            assemble_frame(|| self.read_chunk(), timeout)
+        }
+
+        fn describe(&self) -> String {
+            self.label.clone()
+        }
+    }
+}
 
 mod k3sc {
     use super::*;

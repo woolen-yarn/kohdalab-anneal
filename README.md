@@ -73,7 +73,7 @@ Windows には対応していません。
 | Run and Stop | Tested at low temperature with the lamp HEAT switch off |
 | Auto-stop, Hold/Resume, long logging, program switching before Run | Simulation only |
 | MILA-3000 | Not supported yet (planned for 1.0) |
-| Windows 10/11 x64 with the WinUSB driver | Not yet tested on the furnace; simulation and CLI tested in CI |
+| Windows 10/11 x64 with the OMRON K3SC driver (COM port) or WinUSB | Not yet tested on the furnace; simulation and CLI tested in CI |
 
 Confirmed controller settings on our unit: unit 01, 9600 bit/s 7E2, K
 thermocouple, °C with one decimal, 16 programs × 16 segments, time unit mm.ss,
@@ -102,26 +102,32 @@ sudo udevadm control --reload && sudo udevadm trigger
 
 ## Windows
 
-The rear-USB bridge must use the **WinUSB** driver; Windows does not assign
-it by itself. Do this once per PC, as an administrator:
+The rear-USB bridge needs a driver on Windows. Install one of these once per
+PC, as an administrator:
 
-1. Connect the furnace USB and turn the furnace on.
-2. Run `kohdalab-anneal-cli usb`. It lists the bridge (`0590:001C`) and its
-   driver without opening it.
-3. If the driver is not `WinUSB`, open [Zadig](https://zadig.akeo.ie/),
-   choose *Options → List All Devices*, select **USB-RS485 Converter**
-   (`0590 001C`), choose **WinUSB** and press *Replace Driver* (or *Install
-   Driver*).
-4. Run `kohdalab-anneal-cli usb` again: the line ends with `ready`.
+- **OMRON K3SC USB driver** (recommended). The bridge then appears as
+  *OMRON K3SC-10 Interface Converter Virtual COM Port* under *Ports (COM & LPT)*,
+  and the app uses that COM port at 9600 bit/s 7E2. OMRON ships the driver with
+  CX-One (folder `K3SC`, file `k3scusb.inf`); install it with
+  `pnputil /add-driver k3scusb.inf /install` or *Install* from the INF's menu,
+  and accept the OMRON publisher prompt. OMRON software such as CX-Thermo keeps
+  working.
+- **WinUSB**, assigned with [Zadig](https://zadig.akeo.ie/) (*Options → List All
+  Devices*, **USB-RS485 Converter** `0590 001C`, **WinUSB**, *Replace Driver*).
+  The app then drives the bridge directly, as on Linux and macOS; OMRON
+  software cannot use the bridge until the device is uninstalled with its driver.
 
-Software that used the OMRON driver for this bridge cannot use it after the
-change; to undo, uninstall the device in Device Manager with its driver.
+`kohdalab-anneal-cli usb` lists the bridge and its driver or COM port without
+opening it; a usable bridge ends with `ready`. *Rear USB* in the app picks the
+COM port when the OMRON driver is installed.
 Settings, logs and recipes are kept under `%USERPROFILE%\.kohdalab\anneal\`
 (see [Settings](#settings--設定)).
 
-背面 USB の変換器には **WinUSB** ドライバーが必要です（PC ごとに一度だけ、管理者で設定）。
-`kohdalab-anneal-cli usb` で変換器とドライバーを確認し、WinUSB でなければ Zadig で
-**USB-RS485 Converter**（`0590 001C`）に WinUSB を割り当ててください。
+背面 USB の変換器には、Windows ではドライバーが必要です（PC ごとに一度だけ、管理者で）。
+おすすめは OMRON の K3SC USB ドライバー（CX-One 付属の `K3SC` フォルダー、`k3scusb.inf`）で、
+変換器が仮想 COM ポートになり、アプリはその COM ポート（9600 bit/s・7E2）で通信します。
+CX-Thermo などの OMRON のソフトもそのまま使えます。代わりに Zadig で WinUSB を割り当てる方法もあります。
+`kohdalab-anneal-cli usb` で、変換器とドライバー（または COM ポート）を開かずに確認できます。
 
 ## Quick start / はじめに
 

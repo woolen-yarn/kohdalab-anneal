@@ -722,9 +722,7 @@ impl Worker {
 }
 
 fn open_usb() -> Result<Box<dyn Link>, String> {
-    crate::transport::K3scLink::open()
-        .map(|l| Box::new(l) as Box<dyn Link>)
-        .map_err(|e| e.to_string())
+    crate::transport::open_rear_usb().map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
