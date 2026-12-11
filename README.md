@@ -73,7 +73,7 @@ Windows には対応していません。
 | Run and Stop | Tested at low temperature with the lamp HEAT switch off |
 | Auto-stop, Hold/Resume, long logging, program switching before Run | Simulation only |
 | MILA-3000 | Not supported yet (planned for 1.0) |
-| Windows 11 x64 with WinUSB | Tested on the furnace (2026-12-11): read, GUI, all 16 programs, write and verify program 13, restore. Run not yet tested on Windows |
+| Windows 11 x64 with WinUSB | Tested on the furnace (2026-12-11): read, GUI, all 16 programs, write and verify program 13, restore, and a 60 °C Run to completion with the CLI guard (lamp HEAT switch off) |
 | Windows with the OMRON K3SC driver (COM port) | Not tested on the furnace. The 2014 driver does not load when Memory Integrity (HVCI) is on |
 
 Confirmed controller settings on our unit: unit 01, 9600 bit/s 7E2, K
