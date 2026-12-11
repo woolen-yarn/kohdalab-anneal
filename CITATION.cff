@@ -2,6 +2,7 @@ cff-version: 1.2.0
 message: "If you use this software in research, please cite it using the metadata below."
 title: "KohdaLab Anneal"
 version: "0.2.0"
+date-released: "2026-12-11"
 license: "MIT"
 repository-code: "https://github.com/woolen-yarn/kohdalab-anneal"
 authors:

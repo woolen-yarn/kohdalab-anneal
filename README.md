@@ -3,7 +3,7 @@
 # KohdaLab Anneal
 
 [![CI](https://github.com/woolen-yarn/kohdalab-anneal/actions/workflows/test.yml/badge.svg)](https://github.com/woolen-yarn/kohdalab-anneal/actions/workflows/test.yml)
-[![Release](https://img.shields.io/github/v/release/woolen-yarn/kohdalab-anneal)](https://github.com/woolen-yarn/kohdalab-anneal/releases/tag/v0.1.0)
+[![Release](https://img.shields.io/github/v/release/woolen-yarn/kohdalab-anneal)](https://github.com/woolen-yarn/kohdalab-anneal/releases/tag/v0.2.0)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 Desktop controller and temperature logger for the ULVAC-RIKO **MILA-5000** lamp
@@ -45,35 +45,39 @@ editor. Right: event log and raw values.
 
 ## Downloads / ダウンロード
 
-[Preview release v0.1.0 / プレビュー版](https://github.com/woolen-yarn/kohdalab-anneal/releases/tag/v0.1.0)
+[Preview release v0.2.0 / プレビュー版](https://github.com/woolen-yarn/kohdalab-anneal/releases/tag/v0.2.0)
 
 | OS / 対応環境 | Installer / インストーラー | Portable / ポータブル |
 | --- | --- | --- |
-| Ubuntu 22.04+ x64 · furnace or simulation | [DEB](https://github.com/woolen-yarn/kohdalab-anneal/releases/download/v0.1.0/kohdalab-anneal-0.1.0-linux-x64.deb) | [tar.gz](https://github.com/woolen-yarn/kohdalab-anneal/releases/download/v0.1.0/kohdalab-anneal-0.1.0-linux-x64-portable.tar.gz) |
-| macOS Apple Silicon · simulation | [DMG](https://github.com/woolen-yarn/kohdalab-anneal/releases/download/v0.1.0/kohdalab-anneal-0.1.0-macos-arm64.dmg) | [ZIP](https://github.com/woolen-yarn/kohdalab-anneal/releases/download/v0.1.0/kohdalab-anneal-0.1.0-macos-arm64-portable.zip) |
+| Windows 10/11 x64 · furnace or simulation | [Setup](https://github.com/woolen-yarn/kohdalab-anneal/releases/download/v0.2.0/KohdaLab-Anneal-0.2.0-Setup.exe) | [ZIP](https://github.com/woolen-yarn/kohdalab-anneal/releases/download/v0.2.0/kohdalab-anneal-0.2.0-windows-x64-portable.zip) |
+| Ubuntu 22.04+ x64 · furnace or simulation | [DEB](https://github.com/woolen-yarn/kohdalab-anneal/releases/download/v0.2.0/kohdalab-anneal-0.2.0-linux-x64.deb) | [tar.gz](https://github.com/woolen-yarn/kohdalab-anneal/releases/download/v0.2.0/kohdalab-anneal-0.2.0-linux-x64-portable.tar.gz) |
+| macOS Apple Silicon · simulation | [DMG](https://github.com/woolen-yarn/kohdalab-anneal/releases/download/v0.2.0/kohdalab-anneal-0.2.0-macos-arm64.dmg) | [ZIP](https://github.com/woolen-yarn/kohdalab-anneal/releases/download/v0.2.0/kohdalab-anneal-0.2.0-macos-arm64-portable.zip) |
 
-[SHA-256](https://github.com/woolen-yarn/kohdalab-anneal/releases/download/v0.1.0/SHA256SUMS.txt) · [Python GUI control / Pythonからの操作](#external-control--外部制御)
+[SHA-256](https://github.com/woolen-yarn/kohdalab-anneal/releases/download/v0.2.0/SHA256SUMS.txt) · [Python GUI control / Pythonからの操作](#external-control--外部制御)
 
-The DEB installs `kohdalab-anneal`, `kohdalab-anneal-cli` and the udev rule, so
-the logged-in user can open the furnace without `sudo`. The furnace has been
-used only from Ubuntu; the macOS app is for simulation and recipe editing
-(ad hoc signed, not notarized). Windows is not supported.
+The Windows Setup installs to `C:\Program Files\Kohdalab\KohdaLab Anneal`; the
+bridge needs a driver once per PC (see [Windows](#windows)). The Windows files
+are not code-signed, so SmartScreen may warn. The DEB installs
+`kohdalab-anneal`, `kohdalab-anneal-cli` and the udev rule, so the logged-in user
+can open the furnace without `sudo`. The macOS app is for simulation and recipe
+editing (ad hoc signed, not notarized).
 
-DEB は GUI・CLI と udev ルールを入れるので、`sudo` なしで炉に接続できます。実機は Ubuntu
-でのみ確認しています。macOS 版はシミュレーションとレシピ編集用です（アドホック署名、公証なし）。
-Windows には対応していません。
+Windows の Setup は `C:\Program Files\Kohdalab\KohdaLab Anneal` に入ります。変換器のドライバーは
+PC ごとに一度だけ設定します（[Windows](#windows)）。Windows 版はコード署名していないので、SmartScreen
+の警告が出ることがあります。DEB は GUI・CLI と udev ルールを入れるので、`sudo` なしで炉に接続できます。
+macOS 版はシミュレーションとレシピ編集用です（アドホック署名、公証なし）。
 
 ## Supported hardware / 対応機器
 
 | Item | Status |
 | --- | --- |
-| MILA-5000 with E5AR-T, rear USB (OMRON K3SC-class bridge `0590:001C`) | Tested on one unit (2026-12-10, Ubuntu 24.04) |
+| MILA-5000 with E5AR-T, rear USB (OMRON K3SC-class bridge `0590:001C`) | Tested on one unit: Ubuntu 24.04 with 0.1.0 (2026-12-10), Windows 11 with 0.2.0 (2026-12-11) |
 | Read settings, live values, all 16 programs | Tested on the furnace |
 | Write a program, read back and compare; restore from backup | Tested on the furnace (empty program 13) |
 | Run and Stop | Tested at low temperature with the lamp HEAT switch off |
 | Auto-stop, Hold/Resume, long logging, program switching before Run | Simulation only |
 | MILA-3000 | Not supported yet (planned for 1.0) |
-| Windows 11 x64 with WinUSB | Tested on the furnace (2026-12-11): read, GUI, all 16 programs, write and verify program 13, restore, and a 60 °C Run to completion with the CLI guard (lamp HEAT switch off) |
+| Windows 11 x64 with WinUSB | Tested on the furnace (2026-12-11, 0.2.0): read, GUI, all 16 programs, write and verify program 13, restore, and a 60 °C Run to completion with the CLI guard (lamp HEAT switch off) |
 | Windows with the OMRON K3SC driver (COM port) | Not tested on the furnace. The 2014 driver does not load when Memory Integrity (HVCI) is on |
 
 Confirmed controller settings on our unit: unit 01, 9600 bit/s 7E2, K
@@ -81,8 +85,9 @@ thermocouple, °C with one decimal, 16 programs × 16 segments, time unit mm.ss,
 **SP start** (see below). Other settings are read at Connect; time units other
 than mm.ss are implemented but not tested on hardware.
 
-実機での確認は1台（2026-12-10、Ubuntu 24.04）です。自動停止・Hold・長時間の記録・Run 前の
-プログラム切り替えは、シミュレーションでのみ確認しています。Windows での実機接続はまだ確認していません。
+実機での確認は1台です（Ubuntu 24.04 で 0.1.0、2026-12-10。Windows 11 + WinUSB で 0.2.0、2026-12-11：読み出し・
+GUI・書き込み照合・低温の Run）。自動停止・Hold・長時間の記録・Run 前のプログラム切り替えは、シミュレーションでのみ
+確認しています。Ubuntu での 0.2.0 はシミュレーション（CI）のみです。
 
 ## Build / ビルド
 

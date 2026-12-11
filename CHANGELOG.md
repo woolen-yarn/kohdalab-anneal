@@ -1,9 +1,10 @@
 # Changelog
 
-## 0.2.0 — unreleased
+## 0.2.0 — 2026-12-11
 
 - Windows x64: Setup and portable ZIP. The furnace bridge needs a driver: the OMRON K3SC USB driver (the app uses its virtual COM port, 9600 7E2) or WinUSB; the app explains this when neither is installed. Binaries include the C runtime. / Windows 版（Setup・ZIP）。炉の USB には OMRON の K3SC ドライバー（仮想 COM ポート）か WinUSB が必要です。
 - `kohdalab-anneal-cli usb` lists the furnace bridges and, on Windows, their drivers without opening them. / 炉の USB 変換器とドライバーを一覧する `usb` コマンド。
+- Tested on the furnace from Windows 11 with WinUSB (2026-12-11): reading, GUI, program write and read-back, and a low-temperature Run. The OMRON driver 1.0.0.4 does not load with Memory integrity on. / Windows 11（WinUSB）で実機を確認しました。OMRON のドライバーはメモリ整合性が有効だと読み込まれません。
 - Settings, CSV logs and recipes now live under `~/.kohdalab/anneal/` (`config/config.json`, `results/`, `recipes/`), as in the other KohdaLab apps; `%USERPROFILE%` on Windows. 0.1.0 settings are imported once and the old files are kept. / 設定・記録・レシピの保存先を他の KohdaLab と同じ `~/.kohdalab/anneal/` にしました。0.1.0 の設定は初回に読み込み、古いファイルは残します。
 
 ## 0.1.0 — 2026-12-10
