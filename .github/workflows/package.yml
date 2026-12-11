@@ -24,6 +24,8 @@ jobs:
     timeout-minutes: 45
     env:
       TARGET: ${{ matrix.target }}
+      # Lab PCs often lack the Visual C++ runtime: link it statically.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.0
         with:
@@ -60,6 +62,12 @@ jobs:
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory dist, portable | Out-Null
           $name = "kohdalab-anneal-$env:ANNEAL_VERSION-windows-x64"
+          foreach ($exe in 'kohdalab-anneal.exe', 'kohdalab-anneal-cli.exe') {
+            $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path "payload\$exe"))
+            if ([Text.Encoding]::ASCII.GetString($bytes) -match '(?i)(vcruntime|msvcp)140[^\x00]*\.dll') {
+              throw "$exe requires an external Visual C++ runtime"
+            }
+          }
           $setup = Join-Path $PWD "dist\KohdaLab-Anneal-$env:ANNEAL_VERSION-Setup.exe"
           Compress-Archive -Path 'payload\*' -DestinationPath "dist\$name-portable.zip"
           Expand-Archive "dist\$name-portable.zip" portable
