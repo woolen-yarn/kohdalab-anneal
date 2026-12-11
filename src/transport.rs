@@ -29,7 +29,10 @@ impl fmt::Display for LinkError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotFound => write!(f, "MILA-5000 USB bridge (0590:001C) not found"),
-            Self::Ambiguous(n) => write!(f, "{n} USB bridges found; connect only one"),
+            Self::Ambiguous(n) => write!(
+                f,
+                "{n} USB bridges found; choose one by its USB port (see `kohdalab-anneal-cli usb`)"
+            ),
             Self::Usb(e) => write!(f, "USB error: {e}"),
             Self::Serial(e) => write!(f, "serial port error: {e}"),
             Self::Timeout => write!(f, "controller did not answer in time"),
@@ -98,15 +101,25 @@ shipped with CX-One), or assign WinUSB to the USB-RS485 Converter (0590:001C); s
 /// COM port and is used through it; otherwise the bridge is driven directly
 /// over USB (Linux and macOS need no driver, Windows needs WinUSB).
 pub fn open_rear_usb() -> Result<Box<dyn Link>, LinkError> {
+    open_rear_usb_at(None)
+}
+
+/// Open the bridge on one USB port (`port` as `kohdalab-anneal-cli usb`
+/// prints it, e.g. `3-2.1`, or a COM port name on Windows). With `None` the
+/// only bridge is opened; several bridges then need a port.
+pub fn open_rear_usb_at(port: Option<&str>) -> Result<Box<dyn Link>, LinkError> {
     if cfg!(windows) {
         let ports = omron_com_ports();
-        match ports.len() {
-            0 => {}
-            1 => return Ok(Box::new(SerialLink::open(&ports[0])?)),
-            n => return Err(LinkError::Ambiguous(n)),
+        match (port, ports.len()) {
+            (Some(p), _) if ports.iter().any(|c| c.eq_ignore_ascii_case(p)) => {
+                return Ok(Box::new(SerialLink::open(p)?));
+            }
+            (Some(_), _) | (None, 0) => {}
+            (None, 1) => return Ok(Box::new(SerialLink::open(&ports[0])?)),
+            (None, n) => return Err(LinkError::Ambiguous(n)),
         }
     }
-    Ok(Box::new(K3scLink::open()?))
+    Ok(Box::new(K3scLink::open_at(port)?))
 }
 
 mod serial {
@@ -215,6 +228,8 @@ mod k3sc {
     /// A MILA-5000 bridge seen on the bus, for diagnostics (`kohdalab-anneal-cli usb`).
     #[derive(Debug, Clone)]
     pub struct BridgeInfo {
+        /// Physical USB port, stable across replugging: `bus-port.port…`.
+        pub port: String,
         pub location: String,
         pub product: Option<String>,
         pub serial: Option<String>,
@@ -228,7 +243,9 @@ mod k3sc {
             let driver = info.driver().map(str::to_owned);
             #[cfg(not(windows))]
             let driver = None;
+            let chain: Vec<String> = info.port_chain().iter().map(u8::to_string).collect();
             Self {
+                port: format!("{}-{}", info.bus_id(), chain.join(".")),
                 location: format!("bus {} addr {:03}", info.bus_id(), info.device_address()),
                 product: info.product_string().map(str::to_owned),
                 serial: info.serial_number().map(str::to_owned),
@@ -258,15 +275,24 @@ mod k3sc {
 
     impl K3scLink {
         pub fn open() -> Result<Self, LinkError> {
+            Self::open_at(None)
+        }
+
+        /// Open the bridge on `port` (see [`BridgeInfo::port`]), or the only one.
+        pub fn open_at(port: Option<&str>) -> Result<Self, LinkError> {
             let found: Vec<_> = nusb::list_devices()
                 .wait()
                 .map_err(usb)?
                 .filter(|d| d.vendor_id() == K3SC_VENDOR && d.product_id() == K3SC_PRODUCT)
+                .filter(|d| port.is_none_or(|p| BridgeInfo::from(d).port == p))
                 .collect();
-            let info = match found.len() {
-                0 => return Err(LinkError::NotFound),
-                1 => &found[0],
-                n => return Err(LinkError::Ambiguous(n)),
+            let info = match (found.len(), port) {
+                (0, Some(p)) => {
+                    return Err(LinkError::Usb(format!("no bridge on USB port {p}")));
+                }
+                (0, None) => return Err(LinkError::NotFound),
+                (1, _) => &found[0],
+                (n, _) => return Err(LinkError::Ambiguous(n)),
             };
             let bridge = BridgeInfo::from(info);
             if !bridge.driver_usable() {
@@ -276,8 +302,8 @@ mod k3sc {
                 )));
             }
             let label = format!(
-                "USB {} · {}",
-                bridge.location,
+                "USB port {} · {}",
+                bridge.port,
                 bridge.product.as_deref().unwrap_or("USB-RS485 Converter")
             );
             let windows_hint = |e: nusb::Error| {

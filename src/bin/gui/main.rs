@@ -28,7 +28,6 @@ const LEFT_WIDTH: f32 = 312.0;
 const RIGHT_WIDTH: f32 = 320.0;
 const TOGGLE_WIDTH: f32 = 34.0;
 /// Below this inner width the Program card stacks Run and Log under the form.
-const NARROW_CARD: f32 = 620.0;
 /// Below this window width the right rail starts hidden (its toggle still opens it).
 const AUTO_HIDE_RIGHT: f32 = 1320.0;
 
@@ -77,7 +76,7 @@ fn main() -> eframe::Result<()> {
             let demo = matches!(capture, Some((_, false)));
             let mut app = App::new(cc.egui_ctx.clone(), offset, simulate || demo);
             if let Some((path, usb)) = capture.clone() {
-                app.start_capture(path, usb);
+                app.start_capture(&cc.egui_ctx, path, usb);
             }
             if gui_api {
                 let ctx = cc.egui_ctx.clone();
@@ -102,6 +101,18 @@ fn main() -> eframe::Result<()> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Prefs {
+    /// Furnace name shown on its card and in the log (`A`, `B`, `C`).
+    name: String,
+    /// USB port of this furnace's bridge (`kohdalab-anneal-cli usb`); empty
+    /// opens the only bridge.
+    port: String,
+    /// The user's label for this furnace, e.g. "MILA-5000 north".
+    label: String,
+    /// Show every furnace's run plot side by side (kept in furnace A's settings).
+    side_by_side: bool,
+    /// Furnaces B and C (only in the first furnace's settings).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    stations: Vec<Prefs>,
     simulation: bool,
     sim_speed: f64,
     node: u8,
@@ -144,6 +155,11 @@ fn legacy_prefs_path() -> PathBuf {
 impl Default for Prefs {
     fn default() -> Self {
         Self {
+            name: "A".into(),
+            port: String::new(),
+            label: String::new(),
+            side_by_side: false,
+            stations: Vec::new(),
             simulation: false,
             sim_speed: 20.0,
             node: 1,
@@ -258,14 +274,15 @@ enum Confirm {
 }
 
 struct Message {
+    /// Furnace (name, index) when more than one is configured.
+    station: Option<(String, usize)>,
     time: String,
     level: Level,
     text: String,
 }
 
-struct App {
+struct Station {
     worker: WorkerHandle,
-    offset: UtcOffset,
     prefs: Prefs,
     saved_prefs: Prefs,
     link: Link,
@@ -284,15 +301,10 @@ struct App {
     run_start_pv: f64,
     logging: Option<PathBuf>,
     log_rows: u64,
-    messages: VecDeque<Message>,
     recipe: Recipe,
     origin: Origin,
     dirty: bool,
     confirm: Option<Confirm>,
-    /// Runtime-only simulation from --simulate or --demo-capture; never saved.
-    force_simulation: bool,
-    /// KohdaLab Control Protocol 1 server (`--gui-api`).
-    api: Option<control::Api>,
     /// Alarm 1–4 settings read on connect.
     alarms: Option<[Alarm; 4]>,
     /// Last automatic stop (time, reason), shown until the next Run.
@@ -312,14 +324,113 @@ struct App {
     device_toggle: Option<bool>,
     /// Recipe folder the recipe path last followed (see `follow_recipe_dir`).
     recipe_dir_seen: PathBuf,
-    follow: bool,
+    /// When the latest sample arrived (LIVE vs STALE).
+    latest_at: Option<std::time::Instant>,
     file_name: String,
     recipe_path: PathBuf,
     start_log_on_run: bool,
+    /// The card's details (Device, SP/MV, alarms) are hidden.
+    collapsed: bool,
+}
+
+struct App {
+    offset: UtcOffset,
+    messages: VecDeque<Message>,
+    /// Runtime-only simulation from --simulate or --demo-capture; never saved.
+    force_simulation: bool,
+    /// KohdaLab Control Protocol 1 server (`--gui-api`).
+    api: Option<control::Api>,
     left_collapsed: bool,
     /// None follows the window width; a click on the toggle makes it explicit.
     right_collapsed: Option<bool>,
     capture: Option<Capture>,
+    /// Up to `MAX_STATIONS` furnaces; the panels show `stations[sel]`.
+    stations: Vec<Station>,
+    sel: usize,
+    /// "Remove this furnace" was clicked on the selected card.
+    remove_pending: bool,
+    /// Settings card expanded.
+    settings_open: bool,
+    /// The centre panel (program bar, plot, steps) is shown. Hiding it only
+    /// changes the view: runs, logging and the worker are untouched.
+    center_open: bool,
+}
+
+const MAX_STATIONS: usize = 3;
+
+/// `a` moved toward `b` by `t` (0–1), opaque.
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+}
+
+/// Card and log colour of furnace `i`.
+fn station_color(i: usize) -> Color32 {
+    [AMBER, PURPLE, TEAL][i % 3]
+}
+
+impl std::ops::Deref for App {
+    type Target = Station;
+    fn deref(&self) -> &Station {
+        &self.stations[self.sel]
+    }
+}
+
+impl std::ops::DerefMut for App {
+    fn deref_mut(&mut self) -> &mut Station {
+        &mut self.stations[self.sel]
+    }
+}
+
+impl Station {
+    fn new(ctx: &egui::Context, offset: UtcOffset, mut prefs: Prefs) -> Self {
+        prefs.stations.clear();
+        let repaint = ctx.clone();
+        let worker = worker::spawn(offset, move || repaint.request_repaint());
+        worker.send(Request::SetInterval(Duration::from_secs_f64(
+            prefs.interval_s,
+        )));
+        worker.send(guard_request(&prefs));
+        let recipe_path = prefs.recipe_dir.join("recipe.anneal.json");
+        Self {
+            worker,
+            saved_prefs: prefs.clone(),
+            prefs,
+            link: Link::Disconnected,
+            info: None,
+            busy: None,
+            progress: None,
+            latest: None,
+            latest_at: None,
+            history: VecDeque::new(),
+            run_start: None,
+            last_run: None,
+            last_run_note: None,
+            run_start_pv: 25.0,
+            logging: None,
+            log_rows: 0,
+            recipe: Recipe {
+                name: "New recipe".into(),
+                ..Recipe::default()
+            },
+            origin: Origin::New,
+            dirty: false,
+            confirm: None,
+            alarms: None,
+            trip: None,
+            stall: None,
+            runaway: None,
+            reconnecting: None,
+            pending_run: None,
+            prefs_changed_at: None,
+            device_toggle: None,
+            recipe_dir_seen: PathBuf::new(),
+            file_name: String::new(),
+            recipe_path,
+            start_log_on_run: true,
+            collapsed: true,
+        }
+    }
 }
 
 struct Capture {
@@ -334,57 +445,26 @@ impl App {
     fn new(ctx: egui::Context, offset: UtcOffset, simulate: bool) -> Self {
         // --simulate / --demo-capture force simulation for this run only; the
         // saved source preference is left as it is.
-        let prefs = Prefs::load();
-        let repaint = ctx.clone();
-        let worker = worker::spawn(offset, move || repaint.request_repaint());
-        worker.send(Request::SetInterval(Duration::from_secs_f64(
-            prefs.interval_s,
-        )));
-        worker.send(guard_request(&prefs));
-        let recipe_path = prefs.recipe_dir.join("recipe.anneal.json");
+        let mut prefs = Prefs::load();
+        let others: Vec<Prefs> = std::mem::take(&mut prefs.stations);
+        let stations = std::iter::once(prefs)
+            .chain(others)
+            .take(MAX_STATIONS)
+            .map(|p| Station::new(&ctx, offset, p))
+            .collect();
         let mut app = Self {
-            worker,
             offset,
-            saved_prefs: prefs.clone(),
-            prefs,
-            link: Link::Disconnected,
-            info: None,
-            busy: None,
-            progress: None,
-            latest: None,
-            history: VecDeque::new(),
-            run_start: None,
-            last_run: None,
-            last_run_note: None,
-            run_start_pv: 25.0,
-            logging: None,
-            log_rows: 0,
             messages: VecDeque::new(),
-            recipe: Recipe {
-                name: "New recipe".into(),
-                ..Recipe::default()
-            },
-            origin: Origin::New,
-            dirty: false,
-            confirm: None,
             force_simulation: simulate,
             api: None,
-            alarms: None,
-            trip: None,
-            stall: None,
-            runaway: None,
-            reconnecting: None,
-            pending_run: None,
-            prefs_changed_at: None,
-            device_toggle: None,
-            recipe_dir_seen: PathBuf::new(),
-            follow: true,
-            file_name: String::new(),
-            recipe_path,
-            start_log_on_run: true,
             left_collapsed: false,
             right_collapsed: None,
             capture: None,
+            stations,
+            sel: 0,
+            remove_pending: false,
+            settings_open: true,
+            center_open: true,
         };
         app.note(
             Level::Info,
@@ -393,9 +473,62 @@ impl App {
         app
     }
 
-    fn start_capture(&mut self, path: PathBuf, usb: bool) {
+    fn start_capture(&mut self, ctx: &egui::Context, path: PathBuf, usb: bool) {
+        // Layout check with several simulated furnaces: KOHDALAB_CAPTURE_STATIONS=2|3.
+        let extra = std::env::var("KOHDALAB_CAPTURE_STATIONS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|_| !usb)
+            .unwrap_or(1)
+            .clamp(1, MAX_STATIONS);
+        self.stations.truncate(1);
+        self.stations[0].prefs.name = "A".into();
+        for i in 1..extra {
+            let mut prefs = self.stations[0].prefs.clone();
+            prefs.name = ["A", "B", "C"][i].into();
+            self.stations.push(Station::new(ctx, self.offset, prefs));
+        }
+        // KOHDALAB_CAPTURE_OFFLINE=1 leaves the last furnace disconnected.
+        let offline = std::env::var("KOHDALAB_CAPTURE_OFFLINE").is_ok() && extra > 1;
+        for i in (1..self.stations.len()).rev() {
+            if offline && i == extra - 1 {
+                continue;
+            }
+            self.sel = i;
+            self.worker
+                .send(Request::SetInterval(Duration::from_millis(250)));
+            self.link = Link::Connecting;
+            self.worker.send(Request::Connect {
+                source: Source::Simulation { speed: 60.0 },
+                node: self.prefs.node,
+            });
+            if i == 1 {
+                // Furnace B runs program 2 so the cards differ.
+                self.worker.send(Request::Run(RunCommand::Run));
+            }
+        }
+        self.sel = 0;
+        if std::env::var("KOHDALAB_CAPTURE_LAYOUT").as_deref() == Ok("side") {
+            self.stations[0].prefs.side_by_side = true;
+        }
+        // Compact rail: Settings closed.
+        if std::env::var("KOHDALAB_CAPTURE_COMPACT").is_ok() {
+            self.stations[0].collapsed = true;
+            self.settings_open = false;
+        }
+        // Monitor view: centre hidden, the rail fills the window.
+        if std::env::var("KOHDALAB_CAPTURE_MONITOR").is_ok() {
+            self.center_open = false;
+        }
+        for (i, label) in ["North", "South", "Spare"].into_iter().enumerate() {
+            if extra > 1
+                && let Some(st) = self.stations.get_mut(i)
+            {
+                st.prefs.label = label.into();
+            }
+        }
         let source = if usb {
-            Source::Usb
+            Source::Usb { port: None }
         } else {
             self.worker
                 .send(Request::SetInterval(Duration::from_millis(250)));
@@ -418,9 +551,14 @@ impl App {
     }
 
     fn drive_capture(&mut self, ctx: &egui::Context) {
-        let Some(cap) = self.capture.as_mut() else {
+        let Some(mut cap) = self.capture.take() else {
             return;
         };
+        self.capture_step(ctx, &mut cap);
+        self.capture = Some(cap);
+    }
+
+    fn capture_step(&mut self, ctx: &egui::Context, cap: &mut Capture) {
         let t = cap.started.elapsed().as_secs_f64();
         ctx.request_repaint_after(Duration::from_millis(100));
         if cap.step == 0 && t > 1.5 {
@@ -499,6 +637,13 @@ impl App {
         self.commit_prefs();
     }
 
+    /// One settings file: furnace A's settings with B and C under `stations`.
+    fn save_all_prefs(&self) {
+        let mut first = self.stations[0].prefs.clone();
+        first.stations = self.stations[1..].iter().map(|s| s.prefs.clone()).collect();
+        first.save();
+    }
+
     fn commit_prefs(&mut self) {
         if self.prefs == self.saved_prefs {
             return;
@@ -515,7 +660,7 @@ impl App {
             self.worker.send(guard_request(&self.prefs));
         }
         if self.capture.is_none() {
-            self.prefs.save();
+            self.save_all_prefs();
         }
         self.saved_prefs = self.prefs.clone();
         self.prefs_changed_at = None;
@@ -564,7 +709,7 @@ impl App {
             return;
         }
         self.note(Level::Warn, format!("Emergency stop ({via})"));
-        if self.api.is_some() {
+        if self.api.is_some() && self.api_station() {
             self.api_reset();
         } else {
             self.worker.send(Request::Run(RunCommand::Reset));
@@ -770,7 +915,9 @@ impl App {
 
     fn note(&mut self, level: Level, text: impl Into<String>) {
         let time = self.now();
+        let station = (self.stations.len() > 1).then(|| (self.prefs.name.clone(), self.sel));
         self.messages.push_back(Message {
+            station,
             time,
             level,
             text: text.into(),
@@ -800,6 +947,21 @@ impl App {
             max_sp: self.prefs.max_sp,
             ..SafetyLimits::default()
         }
+    }
+
+    /// Run `f` with each furnace in turn as the current one.
+    fn for_each_station(&mut self, mut f: impl FnMut(&mut Self)) {
+        let sel = self.sel;
+        for i in 0..self.stations.len() {
+            self.sel = i;
+            f(self);
+        }
+        self.sel = sel.min(self.stations.len().saturating_sub(1));
+    }
+
+    /// The GUI API follows furnace A only.
+    fn api_station(&self) -> bool {
+        self.sel == 0
     }
 
     fn drain_events(&mut self) {
@@ -838,7 +1000,9 @@ impl App {
                     }
                 }
                 Event::Disconnected { reason } => {
-                    self.api_disconnected();
+                    if self.api_station() {
+                        self.api_disconnected();
+                    }
                     self.link = Link::Disconnected;
                     self.stall = None;
                     self.pending_run = None;
@@ -891,8 +1055,11 @@ impl App {
                         self.history.pop_front();
                     }
                     self.latest = Some(s);
+                    self.latest_at = Some(std::time::Instant::now());
                     self.start_pending_run();
-                    self.api_sample();
+                    if self.api_station() {
+                        self.api_sample();
+                    }
                     if self.logging.is_some() {
                         self.log_rows += 1;
                     }
@@ -945,7 +1112,11 @@ impl App {
                     }
                 }
                 Event::Message(level, text) => self.note(level, text),
-                Event::Done { tag, error } => self.api_done(tag, error),
+                Event::Done { tag, error } => {
+                    if self.api_station() {
+                        self.api_done(tag, error);
+                    }
+                }
                 Event::Tripped(reason) => {
                     let time = self.now();
                     self.trip = Some((time, reason));
@@ -965,9 +1136,12 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.drain_events();
+        self.for_each_station(|app| app.drain_events());
         let ctx = root.ctx().clone();
+        // The GUI API addresses furnace A (the first) only.
+        let sel = std::mem::replace(&mut self.sel, 0);
         self.serve_api(&ctx);
+        self.sel = sel;
         let emergency = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Period);
         if ctx.input_mut(|i| i.consume_shortcut(&emergency)) {
             self.emergency_stop(EMERGENCY_KEY);
@@ -984,22 +1158,12 @@ impl eframe::App for App {
             .fill(BG)
             .inner_margin(egui::Margin::symmetric(12, 12));
 
-        if !self.left_collapsed {
+        if !self.left_collapsed && self.center_open {
             egui::Panel::left("left-rail")
                 .exact_size(LEFT_WIDTH)
                 .resizable(false)
                 .frame(rail)
-                .show_inside(root, |ui| {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink(false)
-                        .show(ui, |ui| {
-                            ui.add_enabled_ui(!locked, |ui| self.config_card(ui));
-                            ui.add_space(10.0);
-                            self.furnace_card(ui);
-                            ui.add_space(10.0);
-                            ui.add_enabled_ui(!locked, |ui| self.settings_card(ui));
-                        });
-                });
+                .show_inside(root, |ui| self.rail(ui, locked));
         }
         egui::Panel::left("left-toggle")
             .exact_size(TOGGLE_WIDTH)
@@ -1011,6 +1175,9 @@ impl eframe::App for App {
                     .inner_margin(egui::Margin::symmetric(0, 12)),
             )
             .show_inside(root, |ui| {
+                if !self.center_open {
+                    return;
+                }
                 let label = if self.left_collapsed { ">" } else { "<" };
                 if rail_toggle(ui, label)
                     .on_hover_text(if self.left_collapsed {
@@ -1067,16 +1234,148 @@ impl eframe::App for App {
                     .fill(BG)
                     .inner_margin(egui::Margin::symmetric(8, 12)),
             )
-            .show_inside(root, |ui| self.center(ui));
+            .show_inside(root, |ui| {
+                if self.center_open {
+                    self.center(ui);
+                } else {
+                    self.monitor(ui, locked);
+                }
+            });
 
         self.confirm_dialog(&ctx);
+        if std::mem::take(&mut self.remove_pending) {
+            self.remove_station(self.sel);
+        }
+    }
+}
+
+impl App {
+    /// Left rail: view switch, Config, one card per furnace, Settings. With
+    /// the centre hidden (Monitor view) it fills the central area instead.
+    fn rail(&mut self, ui: &mut egui::Ui, locked: bool) {
+        self.view_switch(ui);
+        egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                ui.add_enabled_ui(!locked, |ui| self.config_card(ui));
+                ui.add_space(10.0);
+                for i in 0..self.stations.len() {
+                    let sel = std::mem::replace(&mut self.sel, i);
+                    let clicked = ui
+                        .push_id(("furnace", i), |ui| self.station_card(ui, i == sel, false))
+                        .inner;
+                    self.sel = sel;
+                    if clicked {
+                        self.select_station(i);
+                    }
+                    ui.add_space(10.0);
+                }
+                if self.stations.len() < MAX_STATIONS
+                    && ui
+                        .add_enabled(!locked, egui::Button::new("+ Add furnace"))
+                        .on_hover_text("Control another furnace from this window (up to three)")
+                        .clicked()
+                {
+                    self.add_station(ui.ctx());
+                }
+                ui.add_space(10.0);
+                ui.add_enabled_ui(!locked, |ui| self.settings_card(ui));
+            });
+    }
+
+    /// Monitor view (centre hidden): one column per furnace with its live
+    /// value, run progress and Stop. Config and Settings stay in Full view.
+    fn monitor(&mut self, ui: &mut egui::Ui, _locked: bool) {
+        self.view_switch(ui);
+        // The centre's warnings, for every furnace.
+        let sel = self.sel;
+        for i in 0..self.stations.len() {
+            self.sel = i;
+            self.alert_banners(ui);
+        }
+        self.sel = sel;
+        if self.api.as_ref().is_some_and(control::Api::owned) {
+            self.api_banner(ui);
+            ui.add_space(6.0);
+        }
+        let n = self.stations.len();
+        let gap = 10.0;
+        let width =
+            ((ui.available_width() - gap * (n as f32 - 1.0)) / n as f32).clamp(260.0, 520.0);
+        let mut pick = None;
+        egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for i in 0..n {
+                        let selected = self.sel;
+                        self.sel = i;
+                        ui.push_id(("monitor", i), |ui| {
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(width, 0.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.set_width(width);
+                                    if self.station_card(ui, i == selected, true) {
+                                        pick = Some(i);
+                                    }
+                                },
+                            );
+                        });
+                        self.sel = selected;
+                    }
+                });
+            });
+        if let Some(i) = pick {
+            self.select_station(i);
+        }
+    }
+
+    /// "View: Full | Monitor". Switching only shows or hides the centre
+    /// panel; nothing is sent to a controller and nothing stops.
+    fn view_switch(&mut self, ui: &mut egui::Ui) {
+        let mut open = self.center_open;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("View").small().color(MUTED));
+            if ui
+                .selectable_label(open, "Full")
+                .on_hover_text("Program bar, plot and steps in the centre")
+                .clicked()
+            {
+                open = true;
+            }
+            if ui
+                .selectable_label(!open, "Monitor")
+                .on_hover_text(
+                    "Live values and run progress only. Runs and logging continue; \
+                     Stop stays on each card.",
+                )
+                .clicked()
+            {
+                open = false;
+            }
+            if !open {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    self.emergency_button(ui);
+                });
+            }
+        });
+        ui.add_space(8.0);
+        if open != self.center_open {
+            self.center_open = open;
+            if !open {
+                // The rail must be visible to monitor anything.
+                self.left_collapsed = false;
+            }
+        }
     }
 }
 
 impl Drop for App {
     fn drop(&mut self) {
         // Keep a change that had not settled when the window closed.
-        self.commit_prefs();
+        self.for_each_station(|app| app.commit_prefs());
     }
 }
 
@@ -1088,6 +1387,218 @@ fn rail_toggle(ui: &mut egui::Ui, label: &str) -> egui::Response {
         )
     })
     .inner
+}
+
+/// "B" or "B · label".
+fn station_title(prefs: &Prefs) -> String {
+    match prefs.label.trim() {
+        "" => prefs.name.clone(),
+        label => format!("{} · {label}", prefs.name),
+    }
+}
+
+/// The furnace's colour dot before its name.
+fn station_dot(ui: &mut egui::Ui, i: usize) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), egui::Sense::hover());
+    ui.painter()
+        .circle_filled(rect.center(), 4.0, station_color(i));
+}
+
+/// USB port of the bridge: listed while the menu is open (opens nothing).
+fn usb_port_combo(ui: &mut egui::Ui, port: &mut String) {
+    let shown = if port.is_empty() {
+        "Only bridge".to_string()
+    } else {
+        port.clone()
+    };
+    egui::ComboBox::from_id_salt("usb-port")
+        .width(150.0)
+        .selected_text(shown)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(port, String::new(), "Only bridge")
+                .on_hover_text("Use the only connected bridge; refused when there are several");
+            let mut ports: Vec<(String, String)> = kohdalab_anneal::transport::list_bridges()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|b| {
+                    let hint = format!("{} · {}", b.location, b.product.unwrap_or_default());
+                    (b.port, hint)
+                })
+                .collect();
+            if cfg!(windows) {
+                ports.extend(
+                    kohdalab_anneal::transport::omron_com_ports()
+                        .into_iter()
+                        .map(|c| (c, "OMRON K3SC driver (COM port)".to_string())),
+                );
+            }
+            if !port.is_empty() && !ports.iter().any(|(p, _)| p == port) {
+                ports.push((port.clone(), "not connected now".to_string()));
+            }
+            for (p, hint) in ports {
+                let label = p.clone();
+                ui.selectable_value(port, p, label).on_hover_text(hint);
+            }
+        })
+        .response
+        .on_hover_text("Each furnace's bridge is told apart by the USB port it is plugged into");
+}
+
+impl App {
+    /// CSV path in the log folder; with several furnaces the name carries
+    /// the furnace, e.g. `anneal-B-20261211-181200.csv`.
+    fn log_path(&self, now: OffsetDateTime) -> PathBuf {
+        let name = logger::default_file_name(now);
+        let tag: String = self
+            .prefs
+            .name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        let name = if self.stations.len() > 1 && !tag.is_empty() {
+            name.replacen("anneal-", &format!("anneal-{tag}-"), 1)
+        } else {
+            name
+        };
+        self.prefs.log_dir.join(name)
+    }
+
+    /// " on furnace B · label" when more than one furnace is configured.
+    fn on_furnace(&self) -> String {
+        if self.stations.len() > 1 {
+            format!(" on furnace {}", self.title())
+        } else {
+            String::new()
+        }
+    }
+
+    /// "B" or "B · label".
+    fn title(&self) -> String {
+        station_title(&self.prefs)
+    }
+
+    fn select_station(&mut self, i: usize) {
+        if i < self.stations.len() && i != self.sel {
+            self.commit_prefs();
+            self.sel = i;
+        }
+    }
+
+    fn add_station(&mut self, ctx: &egui::Context) {
+        if self.stations.len() >= MAX_STATIONS {
+            return;
+        }
+        let used: Vec<String> = self.stations.iter().map(|s| s.prefs.name.clone()).collect();
+        let name = ["A", "B", "C", "D"]
+            .into_iter()
+            .find(|n| !used.iter().any(|u| u == n))
+            .unwrap_or("?");
+        let mut prefs = self.stations[self.sel].prefs.clone();
+        prefs.name = name.into();
+        prefs.port.clear();
+        prefs.stations.clear();
+        self.stations.push(Station::new(ctx, self.offset, prefs));
+        self.sel = self.stations.len() - 1;
+        if self.capture.is_none() {
+            self.save_all_prefs();
+        }
+        self.note(Level::Info, format!("Added furnace {name}"));
+    }
+
+    fn remove_station(&mut self, i: usize) {
+        if self.stations.len() < 2 || i >= self.stations.len() {
+            return;
+        }
+        if !matches!(self.stations[i].link, Link::Disconnected) {
+            self.note(Level::Warn, "Disconnect the furnace before removing it");
+            return;
+        }
+        let name = self.stations[i].prefs.name.clone();
+        // Dropping the station stops its worker thread.
+        drop(self.stations.remove(i));
+        self.sel = self.sel.min(self.stations.len() - 1);
+        if self.capture.is_none() {
+            self.save_all_prefs();
+        }
+        self.note(Level::Info, format!("Removed furnace {name}"));
+    }
+
+    /// One line per furnace above the centre panels: name, state and PV;
+    /// a click selects it. Shown only with two or more furnaces.
+    fn station_selector(&mut self, ui: &mut egui::Ui) {
+        if self.stations.len() < 2 {
+            return;
+        }
+        let mut pick = None;
+        let mut switch = None;
+        ui.horizontal(|ui| {
+            for i in 0..self.stations.len() {
+                let st = &self.stations[i];
+                let state = match (&st.link, st.latest.as_ref()) {
+                    (Link::Connected { .. }, Some(s)) => {
+                        let pv = s.pv.map(|v| format!(" {v:.1}")).unwrap_or_default();
+                        format!("{}{pv}", state_text(s.run_state))
+                    }
+                    (Link::Connecting, _) => "Connecting…".into(),
+                    (Link::Connected { .. }, None) => "Connected".into(),
+                    (Link::Disconnected, _) => "Not connected".into(),
+                };
+                let tripped = if st.trip.is_some() {
+                    " · auto-stop"
+                } else {
+                    ""
+                };
+                let selected = i == self.sel;
+                let mut job = egui::text::LayoutJob::default();
+                let font = egui::FontId::proportional(14.0);
+                job.append(
+                    "●  ",
+                    0.0,
+                    egui::TextFormat::simple(font.clone(), station_color(i)),
+                );
+                job.append(
+                    &format!("{} · {state}{tripped}", station_title(&st.prefs)),
+                    0.0,
+                    egui::TextFormat::simple(font, if selected { TEXT } else { MUTED }),
+                );
+                let button = egui::Button::new(job)
+                    .fill(if selected { BUTTON } else { BG })
+                    .stroke(Stroke::new(
+                        if selected { 1.5_f32 } else { 0.7_f32 },
+                        if selected { station_color(i) } else { BORDER },
+                    ))
+                    .corner_radius(8);
+                if ui.add(button).clicked() {
+                    pick = Some(i);
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let side = self.stations[0].prefs.side_by_side;
+                if ui
+                    .selectable_label(side, "Side by side")
+                    .on_hover_text("Every furnace's plot in its own column")
+                    .clicked()
+                {
+                    switch = Some(true);
+                }
+                if ui
+                    .selectable_label(!side, "Single")
+                    .on_hover_text("The selected furnace's plot and steps only")
+                    .clicked()
+                {
+                    switch = Some(false);
+                }
+                ui.label(RichText::new("Layout").small().color(MUTED));
+            });
+        });
+        if let Some(on) = switch {
+            self.set_side_by_side(on);
+        }
+        ui.add_space(6.0);
+        if let Some(i) = pick {
+            self.select_station(i);
+        }
+    }
 }
 
 /// A right-aligned form label in the first grid column (family form style).
@@ -1131,6 +1642,12 @@ fn short_path(path: &Path, max_chars: usize) -> String {
 
 fn tag(ui: &mut egui::Ui, text: &str, color: Color32) {
     ui.label(RichText::new(text).size(10.5).color(color));
+}
+
+/// Blink phase for warning badges (500 ms, as in IV); asks for the next frame.
+fn blink_on(ctx: &egui::Context) -> bool {
+    ctx.request_repaint_after(Duration::from_millis(250));
+    (ctx.input(|i| i.time) * 2.0) as i64 % 2 == 0
 }
 
 // ------------------------------------------------------------ left rail
@@ -1188,38 +1705,6 @@ impl App {
                     self.save_recipe(&path, &info);
                 }
             });
-            ui.horizontal(|ui| {
-                let disconnected = matches!(self.link, Link::Disconnected);
-                let reconnecting = disconnected && self.reconnecting.is_some();
-                if ui
-                    .add_enabled(
-                        disconnected && !reconnecting,
-                        egui::Button::new("Connect").min_size(Vec2::new(half, 26.0)),
-                    )
-                    .on_disabled_hover_text(if reconnecting {
-                        "Reconnecting automatically"
-                    } else {
-                        "Already connected"
-                    })
-                    .clicked()
-                {
-                    self.connect();
-                }
-                if ui
-                    .add_enabled(
-                        self.connected() || reconnecting,
-                        egui::Button::new("Disconnect").min_size(Vec2::new(half, 26.0)),
-                    )
-                    .on_hover_text(if reconnecting {
-                        "Stop reconnecting"
-                    } else {
-                        "Close the connection"
-                    })
-                    .clicked()
-                {
-                    self.worker.send(Request::Disconnect);
-                }
-            });
         });
     }
 
@@ -1239,7 +1724,9 @@ impl App {
                 speed: self.prefs.sim_speed,
             }
         } else {
-            Source::Usb
+            Source::Usb {
+                port: Some(self.prefs.port.clone()).filter(|p| !p.is_empty()),
+            }
         };
         self.link = Link::Connecting;
         self.worker.send(Request::Connect {
@@ -1328,229 +1815,453 @@ impl App {
         }
     }
 
-    fn furnace_card(&mut self, ui: &mut egui::Ui) {
+    /// One card per furnace, the same for every furnace (family live
+    /// monitor): header with Stop, PV tags, value, output bar, live plot and
+    /// a reserved status line. ▸ opens the details: Device, SP/MV, alarms.
+    /// The look follows the state: running (amber accent), stopped, not
+    /// connected (dimmed); the selected furnace has the selection outline.
+    /// Returns true when the card was clicked (select it).
+    fn station_card(&mut self, ui: &mut egui::Ui, selected: bool, monitor: bool) -> bool {
         let info = self.info();
-        let unit = info.unit_label();
+        let unit = info.unit_label().to_string();
         let connected = self.connected();
-        card(ui, |ui| {
-            ui.horizontal(|ui| {
-                section_title(ui, "Furnace");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let (text, color) = match &self.link {
-                        Link::Connected {
-                            simulated: true, ..
-                        } => ("Simulation", PURPLE),
-                        Link::Connected { .. } => ("Connected", TEAL),
-                        Link::Connecting => ("Connecting…", MUTED),
-                        Link::Disconnected => ("Not connected", MUTED),
+        let operating = self.operating();
+        let s = self.latest.clone();
+        let open = monitor || !self.collapsed;
+        let fill = if !connected {
+            BG
+        } else if operating {
+            lerp_color(PANEL, AMBER, 0.06)
+        } else {
+            PANEL
+        };
+        let stroke = if selected {
+            Stroke::new(1.5_f32, SELECTION)
+        } else {
+            Stroke::new(0.7_f32, BORDER)
+        };
+        let mut stop = false;
+        let response = egui::Frame::new()
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(10)
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                // Header: details toggle, furnace, Stop.
+                ui.horizontal(|ui| {
+                    if !monitor {
+                        let arrow = if open { "▾" } else { "▸" };
+                        if ui
+                            .small_button(arrow)
+                            .on_hover_text("Show or hide Device, SP/MV and alarms")
+                            .clicked()
+                        {
+                            self.collapsed = open;
+                        }
+                    }
+                    station_dot(ui, self.sel);
+                    let title = if self.stations.len() > 1 || !self.prefs.label.trim().is_empty() {
+                        format!("Furnace {}", self.title())
+                    } else {
+                        "Furnace".to_string()
                     };
-                    ui.label(RichText::new(text).color(color));
+                    section_title(ui, &title);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let reconnecting = self.reconnecting.is_some();
+                        match &self.link {
+                            Link::Connected { .. } => {
+                                if ui
+                                    .add(stop_button("Stop"))
+                                    .on_hover_text(format!(
+                                        "Stop furnace {} now (controller Reset)",
+                                        self.prefs.name
+                                    ))
+                                    .clicked()
+                                {
+                                    stop = true;
+                                }
+                            }
+                            Link::Disconnected if reconnecting => {
+                                if ui
+                                    .button("Cancel")
+                                    .on_hover_text("Stop reconnecting")
+                                    .clicked()
+                                {
+                                    self.worker.send(Request::Disconnect);
+                                }
+                            }
+                            Link::Disconnected => {
+                                if ui
+                                    .add(primary_button("Connect"))
+                                    .on_hover_text("Open this furnace's controller (reads only)")
+                                    .clicked()
+                                {
+                                    self.connect();
+                                }
+                            }
+                            Link::Connecting => {
+                                ui.add_enabled(false, egui::Button::new("Connecting…"));
+                            }
+                        }
+                    });
                 });
-            });
-            let source = if self.simulation() {
-                "Simulation"
-            } else {
-                "Rear USB"
-            };
-            let dot = if connected { "●" } else { "○" };
-            let forced = self.force_simulation;
-            // Closed once when a connection is made; the user can reopen it.
-            egui::CollapsingHeader::new(format!("Device · {source}  {dot}"))
-                .id_salt("device")
-                .default_open(!connected)
-                .open(self.device_toggle.take())
-                .show(ui, |ui| {
-                    if connected {
+                // Monitor is for watching: Device settings stay in Full view.
+                if open && !monitor {
+                    self.device_section(ui, &info);
+                }
+                ui.separator();
+                // Family live monitor: quantity, origin, freshness, badge;
+                // the run state on the right.
+                let simulated = matches!(
+                    self.link,
+                    Link::Connected {
+                        simulated: true,
+                        ..
+                    }
+                );
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("PV").strong().color(PV_COLOR));
+                    if connected || !self.history.is_empty() {
+                        tag(ui, if simulated { "SIM" } else { "USB" }, MUTED);
+                    }
+                    let (state, color) = self.live_state();
+                    tag(ui, state, color);
+                    // Reserved badge slot (family geometry): never resizes the card.
+                    let (rect, _) =
+                        ui.allocate_exact_size(Vec2::new(34.0, 14.0), egui::Sense::hover());
+                    if let Some(badge) = self.live_badge() {
+                        let on = blink_on(ui.ctx());
+                        ui.painter()
+                            .rect_filled(rect, 3.0, if on { STOP } else { BUTTON });
+                        ui.painter().text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            badge,
+                            egui::FontId::proportional(9.0),
+                            Color32::WHITE,
+                        );
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        self.state_chip(ui);
+                    });
+                });
+                let input_error = s.as_ref().is_some_and(|s| s.input_error());
+                let pv_text = match s.as_ref() {
+                    Some(_) if input_error => "Input error".to_string(),
+                    Some(s) => s.pv.map(|v| self.temp(v)).unwrap_or("—".into()),
+                    None => "—".into(),
+                };
+                // Same row height either way, so the card never jumps.
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 30.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        if input_error {
+                            ui.label(RichText::new(pv_text).size(22.0).color(ERROR))
+                                .on_hover_text("The thermocouple input is out of range or open");
+                        } else {
+                            let color = if connected && s.is_some() {
+                                PV_COLOR
+                            } else {
+                                MUTED
+                            };
+                            ui.label(RichText::new(pv_text).size(22.0).monospace().color(color));
+                            ui.label(RichText::new(&unit).size(16.0).monospace().color(color));
+                        }
+                        if !open {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let sp = s
+                                    .as_ref()
+                                    .and_then(|s| s.sp)
+                                    .filter(|_| connected)
+                                    .map(|v| self.temp(v))
+                                    .unwrap_or("—".into());
+                                ui.label(RichText::new(sp).monospace().color(SP_COLOR));
+                                ui.label(RichText::new("SP").small().strong().color(SP_COLOR));
+                            });
+                        }
+                    },
+                );
+                // 6 px output bar (family bar; MV is 0–100 %, so it is unipolar).
+                let (bar, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), 6.0),
+                    egui::Sense::hover(),
+                );
+                ui.painter().rect_filled(bar, 3.0, BUTTON);
+                if let Some(mv) = s.as_ref().and_then(|s| s.mv).filter(|_| connected) {
+                    let mut fill = bar;
+                    fill.set_width(bar.width() * (mv / 100.0).clamp(0.0, 1.0) as f32);
+                    ui.painter().rect_filled(fill, 3.0, MV_COLOR);
+                }
+                ui.add_space(4.0);
+                let spark_h = if monitor { 140.0 } else { 36.0 };
+                if self.history.is_empty() {
+                    // Same height as the plot, so every card is the same size.
+                    let (rect, _) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), spark_h + 14.0),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter().rect_stroke(
+                        rect,
+                        6.0,
+                        Stroke::new(0.7_f32, BORDER),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        if connected {
+                            "Waiting for the first reading"
+                        } else {
+                            "Not connected"
+                        },
+                        egui::FontId::proportional(12.0),
+                        MUTED,
+                    );
+                } else {
+                    self.sparkline(ui, &unit, spark_h);
+                }
+                // Reserved status line: progress while running, otherwise
+                // the state in words.
+                ui.add_space(2.0);
+                self.status_line(ui);
+                if open {
+                    ui.add_space(6.0);
+                    self.live_values(ui, &unit, s.as_ref());
+                    ui.add_space(4.0);
+                    self.alarm_row(ui, &info, s.as_ref());
+                }
+            })
+            .response;
+        if stop {
+            self.emergency_stop("card Stop");
+        }
+        // Passive click test: does not take clicks from the card's own widgets.
+        !selected && ui.input(|i| i.pointer.primary_clicked()) && response.hovered()
+    }
+
+    /// Device: source, unit no., label, USB port (editable while
+    /// disconnected) and the controller model once connected.
+    fn device_section(&mut self, ui: &mut egui::Ui, info: &ControllerInfo) {
+        let connected = self.connected();
+        let source = if self.simulation() {
+            "Simulation"
+        } else {
+            "Rear USB"
+        };
+        let dot = if connected { "●" } else { "○" };
+        let forced = self.force_simulation;
+        // Closed once when a connection is made; the user can reopen it.
+        egui::CollapsingHeader::new(format!("Device · {source}  {dot}"))
+            .id_salt("device")
+            .default_open(!connected)
+            .open(self.device_toggle.take())
+            .show(ui, |ui| {
+                if let Link::Connected { label, .. } = &self.link {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} v{}.{:02} · {} × {} seg · {}",
+                            info.model.split_whitespace().next().unwrap_or("E5AR-T"),
+                            info.version >> 8,
+                            info.version & 0xFF,
+                            info.program_count,
+                            info.segments_per_program,
+                            info.time_unit.label()
+                        ))
+                        .small()
+                        .color(MUTED),
+                    )
+                    .on_hover_text(label.as_str());
+                }
+                if connected {
+                    ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("Disconnect to change these")
                                 .small()
                                 .color(MUTED),
                         );
-                    }
-                    ui.add_enabled_ui(!connected, |ui| {
-                        egui::Grid::new("device-grid")
-                            .num_columns(2)
-                            .spacing([8.0, 6.0])
-                            .show(ui, |ui| {
-                                form_label(ui, "Source", 64.0);
-                                ui.add_enabled_ui(!forced, |ui| {
-                                    egui::ComboBox::from_id_salt("source")
-                                        .width(150.0)
-                                        .selected_text(source)
-                                        .show_ui(ui, |ui| {
-                                            ui.selectable_value(
-                                                &mut self.prefs.simulation,
-                                                false,
-                                                "Rear USB",
-                                            )
-                                            .on_hover_text(
-                                                "OMRON K3SC USB-RS485 bridge, 0590:001C",
-                                            );
-                                            ui.selectable_value(
-                                                &mut self.prefs.simulation,
-                                                true,
-                                                "Simulation",
-                                            );
-                                        });
-                                })
-                                .response
-                                .on_disabled_hover_text(
-                                    "Started with --simulate: simulation only for this run",
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .button("Disconnect")
+                                .on_hover_text(
+                                    "Close the connection (the controller keeps running)",
+                                )
+                                .clicked()
+                            {
+                                self.worker.send(Request::Disconnect);
+                            }
+                        });
+                    });
+                }
+                ui.add_enabled_ui(!connected, |ui| {
+                    egui::Grid::new("device-grid")
+                        .num_columns(2)
+                        .spacing([8.0, 6.0])
+                        .show(ui, |ui| {
+                            form_label(ui, "Source", 64.0);
+                            ui.add_enabled_ui(!forced, |ui| {
+                                egui::ComboBox::from_id_salt("source")
+                                    .width(150.0)
+                                    .selected_text(source)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut self.prefs.simulation,
+                                            false,
+                                            "Rear USB",
+                                        )
+                                        .on_hover_text("OMRON K3SC USB-RS485 bridge, 0590:001C");
+                                        ui.selectable_value(
+                                            &mut self.prefs.simulation,
+                                            true,
+                                            "Simulation",
+                                        );
+                                    });
+                            })
+                            .response
+                            .on_disabled_hover_text(
+                                "Started with --simulate: simulation only for this run",
+                            );
+                            ui.end_row();
+                            form_label(ui, "Unit no.", 64.0);
+                            ui.add(egui::DragValue::new(&mut self.prefs.node).range(0..=99));
+                            ui.end_row();
+                            form_label(ui, "Label", 64.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.prefs.label)
+                                    .hint_text("e.g. MILA-5000 north")
+                                    .desired_width(150.0)
+                                    .char_limit(24),
+                            )
+                            .on_hover_text("Shown on the card, the selector and the plots");
+                            ui.end_row();
+                            if !self.simulation() {
+                                form_label(ui, "USB port", 64.0);
+                                usb_port_combo(ui, &mut self.prefs.port);
+                                ui.end_row();
+                            }
+                            if self.simulation() {
+                                form_label(ui, "Speed", 64.0);
+                                ui.add(
+                                    egui::DragValue::new(&mut self.prefs.sim_speed)
+                                        .range(1.0..=200.0)
+                                        .suffix(" ×"),
                                 );
                                 ui.end_row();
-                                form_label(ui, "Unit no.", 64.0);
-                                ui.add(egui::DragValue::new(&mut self.prefs.node).range(0..=99));
-                                ui.end_row();
-                                if self.simulation() {
-                                    form_label(ui, "Speed", 64.0);
-                                    ui.add(
-                                        egui::DragValue::new(&mut self.prefs.sim_speed)
-                                            .range(1.0..=200.0)
-                                            .suffix(" ×"),
-                                    );
-                                    ui.end_row();
-                                }
-                            });
-                    });
+                            }
+                        });
                 });
-            if let Link::Connected { label, .. } = &self.link {
-                ui.label(
-                    RichText::new(format!(
-                        "{} v{}.{:02} · {} × {} seg · {}",
-                        info.model.split_whitespace().next().unwrap_or("E5AR-T"),
-                        info.version >> 8,
-                        info.version & 0xFF,
-                        info.program_count,
-                        info.segments_per_program,
-                        info.time_unit.label()
-                    ))
-                    .small()
-                    .color(MUTED),
-                )
-                .on_hover_text(label.as_str());
-            }
-            ui.separator();
+                if self.stations.len() > 1
+                    && !connected
+                    && ui
+                        .small_button("Remove this furnace")
+                        .on_hover_text("Remove it from this window; its settings are deleted")
+                        .clicked()
+                {
+                    self.remove_pending = true;
+                }
+            });
+    }
 
-            // Primary live readout: PV (measured), with origin and freshness tags.
-            let s = self.latest.clone();
-            let simulated = matches!(
-                self.link,
-                Link::Connected {
-                    simulated: true,
-                    ..
-                }
-            );
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("PV").strong().color(PV_COLOR));
-                if connected {
-                    tag(ui, if simulated { "SIM" } else { "USB" }, MUTED);
-                    tag(ui, "LIVE", PLOT_BLUE);
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let state = s.as_ref().map(|s| s.run_state);
-                    let (text, color) = match state {
-                        Some(RunState::Running | RunState::Wait | RunState::Standby) => {
-                            ("Running", AMBER)
-                        }
-                        Some(RunState::Hold) => ("Hold", AMBER),
-                        Some(RunState::End) => ("End", PLOT_BLUE),
-                        Some(RunState::Reset) => ("Stopped", MUTED),
-                        Some(other) => (other.label(), ERROR),
-                        None => ("—", MUTED),
-                    };
-                    egui::Frame::new()
-                        .fill(BUTTON)
-                        .corner_radius(6)
-                        .inner_margin(egui::Margin::symmetric(8, 2))
-                        .show(ui, |ui| ui.label(RichText::new(text).small().color(color)));
-                });
+    /// Filled chip: RUNNING / HOLD (amber), STOPPED, END, OFFLINE.
+    fn state_chip(&self, ui: &mut egui::Ui) {
+        let state = self.latest.as_ref().map(|s| s.run_state);
+        let (text, fill, color) = match (self.connected(), state) {
+            (false, _) => ("OFFLINE", BUTTON, MUTED),
+            (true, Some(RunState::Running | RunState::Wait | RunState::Standby)) => {
+                ("RUNNING", AMBER, BG)
+            }
+            (true, Some(RunState::Hold)) => ("HOLD", AMBER, BG),
+            (true, Some(RunState::End)) => ("END", BUTTON, PLOT_BLUE),
+            (true, Some(RunState::Reset)) => ("STOPPED", BUTTON, MUTED),
+            (true, Some(other)) => (other.label(), BUTTON, ERROR),
+            (true, None) => ("—", BUTTON, MUTED),
+        };
+        egui::Frame::new()
+            .fill(fill)
+            .corner_radius(6)
+            .inner_margin(egui::Margin::symmetric(8, 1))
+            .show(ui, |ui| {
+                ui.label(RichText::new(text).size(10.0).strong().color(color))
             });
-            let input_error = s.as_ref().is_some_and(|s| s.input_error());
-            let pv_text = match s.as_ref() {
-                Some(_) if input_error => "Input error".to_string(),
-                Some(s) => s.pv.map(|v| self.temp(v)).unwrap_or("—".into()),
-                None => "—".into(),
-            };
-            // Same row height either way, so the card never jumps.
-            ui.allocate_ui_with_layout(
-                Vec2::new(ui.available_width(), 38.0),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    if input_error {
-                        ui.label(RichText::new(pv_text).size(22.0).color(ERROR))
-                            .on_hover_text("The thermocouple input is out of range or open");
-                    } else {
-                        let color = if s.is_some() { PV_COLOR } else { MUTED };
-                        ui.label(RichText::new(pv_text).size(30.0).monospace().color(color));
-                        ui.label(RichText::new(unit).size(20.0).monospace().color(color));
-                    }
-                },
-            );
-            self.sparkline(ui, unit);
-            ui.add_space(4.0);
-            ui.columns(2, |cols| {
-                let sp = s
-                    .as_ref()
-                    .and_then(|s| s.sp)
-                    .map(|v| format!("{} {unit}", self.temp(v)));
-                let mv = s.as_ref().and_then(|s| s.mv).map(|v| format!("{v:.1} %"));
-                for (ui, (name, value, color, hint)) in cols.iter_mut().zip([
-                    ("SP", sp, SP_COLOR, "Controller setpoint"),
-                    ("MV", mv, MV_COLOR, "Heater output"),
-                ]) {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(name).strong().color(color))
-                            .on_hover_text(hint);
-                        tag(ui, if name == "SP" { "SETPOINT" } else { "OUTPUT" }, MUTED);
-                    });
+    }
+
+    /// One reserved two-row block under the plot: run progress while the
+    /// controller runs, otherwise the state, program and any automatic stop.
+    fn status_line(&self, ui: &mut egui::Ui) {
+        let h = 30.0;
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), h),
+            Layout::top_down(Align::Min),
+            |ui| {
+                ui.set_min_height(h);
+                if let Some((time, _)) = &self.trip {
                     ui.label(
-                        RichText::new(value.unwrap_or("—".into()))
-                            .size(17.0)
-                            .monospace()
-                            .color(if s.is_some() { color } else { MUTED }),
+                        RichText::new(format!("Automatic stop at {time}"))
+                            .small()
+                            .color(ERROR),
                     );
-                }
-            });
-            ui.add_space(4.0);
-            egui::Grid::new("live-grid")
-                .num_columns(2)
-                .spacing([10.0, 2.0])
-                .show(ui, |ui| {
-                    let operating = s.as_ref().is_some_and(|s| s.run_state.is_operating());
-                    let row = |ui: &mut egui::Ui, k: &str, v: String| {
-                        ui.label(RichText::new(k).small().color(MUTED));
-                        ui.label(RichText::new(v).small().monospace());
-                        ui.end_row();
+                } else if self.operating() {
+                    self.run_progress(ui);
+                } else {
+                    let program = self
+                        .latest
+                        .as_ref()
+                        .and_then(|s| s.program)
+                        .map(|p| format!(" · program {p}"))
+                        .unwrap_or_default();
+                    let text = match &self.link {
+                        Link::Connected { .. } => match self.state() {
+                            RunState::End => format!("Program ended{program}"),
+                            _ => format!("Stopped{program} · heating off"),
+                        },
+                        Link::Connecting => "Connecting…".to_string(),
+                        Link::Disconnected if self.history.is_empty() => {
+                            "Not connected · Connect reads the controller".to_string()
+                        }
+                        Link::Disconnected => "Not connected · last trace kept".to_string(),
                     };
-                    row(
-                        ui,
-                        "Program",
-                        s.as_ref()
-                            .and_then(|s| s.program)
-                            .map(|p| p.to_string())
-                            .unwrap_or("—".into()),
-                    );
-                    row(
-                        ui,
-                        "Segment",
-                        s.as_ref()
-                            .filter(|_| operating)
-                            .and_then(|s| s.segment)
-                            .map(|p| p.to_string())
-                            .unwrap_or("—".into()),
-                    );
-                    row(
-                        ui,
-                        "Remaining",
-                        s.as_ref()
-                            .filter(|_| operating)
-                            .and_then(|s| s.segment_remaining_s)
-                            .map(e5ar::format_duration)
-                            .unwrap_or("—".into()),
-                    );
+                    ui.label(RichText::new(text).small().color(MUTED));
+                }
+            },
+        );
+    }
+
+    /// SP and MV (family two-column values) and the program number.
+    fn live_values(&self, ui: &mut egui::Ui, unit: &str, s: Option<&Snapshot>) {
+        ui.columns(2, |cols| {
+            let sp = s
+                .and_then(|s| s.sp)
+                .map(|v| format!("{} {unit}", self.temp(v)));
+            let mv = s.and_then(|s| s.mv).map(|v| format!("{v:.1} %"));
+            for (ui, (name, value, color, hint)) in cols.iter_mut().zip([
+                ("SP", sp, SP_COLOR, "Controller setpoint"),
+                ("MV", mv, MV_COLOR, "Heater output"),
+            ]) {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(name).strong().color(color))
+                        .on_hover_text(hint);
+                    tag(ui, if name == "SP" { "SETPOINT" } else { "OUTPUT" }, MUTED);
                 });
-            ui.add_space(4.0);
-            self.alarm_row(ui, &info, s.as_ref());
+                ui.label(
+                    RichText::new(value.unwrap_or("—".into()))
+                        .size(17.0)
+                        .monospace()
+                        .color(if s.is_some() { color } else { MUTED }),
+                );
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Program").small().color(MUTED));
+            ui.label(
+                RichText::new(
+                    s.and_then(|s| s.program)
+                        .map(|p| p.to_string())
+                        .unwrap_or("—".into()),
+                )
+                .small()
+                .monospace(),
+            );
         });
     }
 
@@ -1627,57 +2338,125 @@ impl App {
         ui.add(egui::Label::new(RichText::new(text).small().color(color)).wrap());
     }
 
-    /// Last ten minutes of PV and SP under the live value (family live trend).
-    fn sparkline(&self, ui: &mut egui::Ui, unit: &str) {
+    /// LIVE / STALE / HELD / WAITING, as in IV and TRKR. STALE: no sample
+    /// for three poll intervals. HELD: disconnected, last trace kept.
+    fn live_state(&self) -> (&'static str, Color32) {
+        match (self.connected(), self.latest_at) {
+            (true, Some(at))
+                if at.elapsed().as_secs_f64() > 3.0 * self.prefs.interval_s.max(1.0) =>
+            {
+                ("STALE", AMBER)
+            }
+            (true, Some(_)) => ("LIVE", PLOT_BLUE),
+            (true, None) => ("WAITING", MUTED),
+            (false, _) if !self.history.is_empty() => ("HELD", MUTED),
+            (false, _) => ("", MUTED),
+        }
+    }
+
+    /// Text for the reserved badge slot: an automatic stop or an
+    /// over-temperature alarm that is on.
+    fn live_badge(&self) -> Option<&'static str> {
+        if self.trip.is_some() {
+            Some("STOP")
+        } else if self.runaway.is_some() {
+            Some("MV 0")
+        } else {
+            None
+        }
+    }
+
+    /// PV and SP over the last minutes under the live value (family live
+    /// monitor). The window grows from one to ten minutes: a furnace changes
+    /// over minutes, so the family's 30 s would show a flat line.
+    fn sparkline(&self, ui: &mut egui::Ui, unit: &str, height: f32) {
         let now = self.history.back().map(|s| s.t).unwrap_or(0.0);
-        let window = 600.0;
+        let first = self.history.front().map(|s| s.t).unwrap_or(now);
+        let window = (now - first).clamp(60.0, 600.0);
         let recent = || {
             self.history
                 .iter()
                 .rev()
                 .take_while(move |s| now - s.t <= window)
         };
-        let pv: PlotPoints = recent()
+        let pv: Vec<[f64; 2]> = recent()
             .filter_map(|s| s.pv.map(|v| [(s.t - now) / 60.0, v]))
             .collect();
-        let sp: PlotPoints = recent()
+        let sp: Vec<[f64; 2]> = recent()
             .filter_map(|s| s.sp.map(|v| [(s.t - now) / 60.0, v]))
             .collect();
-        Plot::new("sparkline")
-            .height(64.0)
+        // At least 10 degrees tall, so noise does not look like a swing.
+        let (lo, hi) = pv
+            .iter()
+            .chain(&sp)
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+                (lo.min(p[1]), hi.max(p[1]))
+            });
+        let mut plot = Plot::new(("sparkline", self.sel))
+            .height(height)
             .show_background(false)
+            .show_axes([true, true])
+            .show_grid([true, true])
             .allow_drag(false)
             .allow_zoom(false)
             .allow_scroll(false)
             .allow_boxed_zoom(false)
-            .include_x(-10.0)
+            .include_x(-window / 60.0)
             .include_x(0.0)
-            .label_formatter(|_, _| String::new())
-            .show(ui, |p| {
-                p.line(
-                    Line::new("SP", sp)
-                        .color(SP_COLOR)
-                        .width(1.0_f32)
-                        .style(LineStyle::dashed_dense()),
-                );
-                p.line(Line::new("PV", pv).color(PV_COLOR).width(1.5_f32));
-            });
-        let age = self
-            .latest
-            .as_ref()
-            .map(|_| "updated each poll".to_string())
-            .unwrap_or("no data".into());
+            .label_formatter(|_, _| String::new());
+        if lo.is_finite() && hi - lo < 10.0 {
+            let mid = (lo + hi) / 2.0;
+            plot = plot.include_y(mid - 5.0).include_y(mid + 5.0);
+        }
+        plot.show(ui, |p| {
+            p.line(
+                Line::new("SP", PlotPoints::from(sp))
+                    .color(SP_COLOR)
+                    .width(1.0_f32)
+                    .style(LineStyle::dashed_dense()),
+            );
+            p.line(
+                Line::new("PV", PlotPoints::from(pv))
+                    .color(PV_COLOR)
+                    .width(1.5_f32),
+            );
+        });
+        let age = match self.latest_at {
+            Some(at) if self.connected() => {
+                format!("updated {:.1} s ago", at.elapsed().as_secs_f64())
+            }
+            _ if !self.history.is_empty() => "held".to_string(),
+            _ => "no data".to_string(),
+        };
         ui.label(
             RichText::new(format!("Time · min ago · {unit} · {age}"))
-                .size(10.5)
+                .size(9.0)
                 .color(MUTED),
         );
     }
 
     fn settings_card(&mut self, ui: &mut egui::Ui) {
         let temp_unit = self.info().unit_label();
+        let title = if self.stations.len() > 1 {
+            format!("Settings · {}", self.title())
+        } else {
+            "Settings".to_string()
+        };
         card(ui, |ui| {
-            section_title(ui, "Settings");
+            ui.horizontal(|ui| {
+                let arrow = if self.settings_open { "▾" } else { "▸" };
+                if ui
+                    .small_button(arrow)
+                    .on_hover_text("Show or hide the settings")
+                    .clicked()
+                {
+                    self.settings_open = !self.settings_open;
+                }
+                section_title(ui, &title);
+            });
+            if !self.settings_open {
+                return;
+            }
             ui.add_space(4.0);
             egui::Grid::new("settings-grid")
                 .num_columns(2)
@@ -1737,19 +2516,23 @@ impl App {
     /// (plot and segment progress), then review the last run (plot and
     /// editor) until the next Run or Close.
     fn center(&mut self, ui: &mut egui::Ui) {
+        self.station_selector(ui);
         self.alert_banners(ui);
         let locked = self.api.as_ref().is_some_and(control::Api::owned);
         if locked {
             self.api_banner(ui);
             ui.add_space(6.0);
         }
-        ui.add_enabled_ui(!locked, |ui| self.program_card(ui));
+        self.control_bar(ui, locked);
         // Reads and writes replace the editor, and a pending Run starts what
         // the controller holds: no edits until they finish.
         let locked = locked || self.busy.is_some() || self.pending_run.is_some();
         ui.add_space(8.0);
         let mode = self.center_mode();
-        self.status_row(ui, mode != CenterMode::Edit);
+        if self.side_by_side() {
+            self.plot_columns(ui, locked, mode);
+            return;
+        }
         match mode {
             CenterMode::Edit => {
                 ui.separator();
@@ -1831,6 +2614,133 @@ impl App {
         }
     }
 
+    /// Side-by-side layout: chosen and more than one furnace.
+    fn side_by_side(&self) -> bool {
+        self.stations.len() > 1 && self.stations[0].prefs.side_by_side
+    }
+
+    fn set_side_by_side(&mut self, on: bool) {
+        let first = &mut self.stations[0];
+        first.prefs.side_by_side = on;
+        first.saved_prefs.side_by_side = on;
+        if self.capture.is_none() {
+            self.save_all_prefs();
+        }
+    }
+
+    /// Every furnace's run plot in its own column (up to three), then the
+    /// selected furnace's steps below. A click on a column header selects it.
+    fn plot_columns(&mut self, ui: &mut egui::Ui, locked: bool, mode: CenterMode) {
+        if mode == CenterMode::Run {
+            self.run_progress(ui);
+        }
+        ui.add_space(4.0);
+        let n = self.stations.len();
+        let gap = 10.0;
+        let width = ((ui.available_width() - gap * (n as f32 - 1.0)) / n as f32).max(120.0);
+        let height = (ui.available_height() * 0.58).max(200.0);
+        let mut pick = None;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for i in 0..n {
+                let selected = self.sel;
+                self.sel = i;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(width, height),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(width);
+                        if self.plot_header(ui, i == selected) {
+                            pick = Some(i);
+                        }
+                        self.trend_plot(ui);
+                    },
+                );
+                self.sel = selected;
+            }
+        });
+        if let Some(i) = pick {
+            self.select_station(i);
+        }
+        ui.add_space(4.0);
+        ui.separator();
+        let size = Vec2::new(ui.available_width(), ui.available_height());
+        ui.allocate_ui_with_layout(size, Layout::top_down(Align::Min), |ui| match mode {
+            CenterMode::Run => self.segment_progress(ui),
+            CenterMode::Review => {
+                ui.add_enabled_ui(!locked, |ui| self.segments(ui, false));
+            }
+            CenterMode::Edit => {
+                ui.add_enabled_ui(!locked, |ui| self.segments(ui, true));
+            }
+        });
+    }
+
+    /// Column header over a side-by-side plot: furnace, state, PV and Stop.
+    /// Returns true when the header was clicked.
+    fn plot_header(&mut self, ui: &mut egui::Ui, selected: bool) -> bool {
+        let connected = self.connected();
+        let mut stop = false;
+        let response = ui
+            .horizontal(|ui| {
+                station_dot(ui, self.sel);
+                let title = RichText::new(self.title()).strong();
+                ui.label(if selected {
+                    title.color(TEXT)
+                } else {
+                    title.color(MUTED)
+                });
+                if let Some(s) = self.latest.as_ref() {
+                    ui.label(RichText::new(state_text(s.run_state)).small().color(MUTED));
+                    if let Some(pv) = s.pv {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} {}",
+                                self.temp(pv),
+                                self.info().unit_label()
+                            ))
+                            .monospace()
+                            .color(PV_COLOR),
+                        );
+                    }
+                }
+                if let Some(badge) = self.live_badge() {
+                    tag(ui, badge, ERROR);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add_enabled(connected, stop_button("Stop"))
+                        .on_hover_text(format!(
+                            "Stop furnace {} now (controller Reset)",
+                            self.title()
+                        ))
+                        .clicked()
+                    {
+                        stop = true;
+                    }
+                });
+            })
+            .response;
+        if selected {
+            let r = response.rect;
+            ui.painter().line_segment(
+                [
+                    egui::pos2(r.left(), r.bottom() + 2.0),
+                    egui::pos2(r.right(), r.bottom() + 2.0),
+                ],
+                Stroke::new(2.0_f32, station_color(self.sel)),
+            );
+        }
+        ui.add_space(4.0);
+        if stop {
+            self.emergency_stop("plot Stop");
+        }
+        response
+            .interact(egui::Sense::click())
+            .on_hover_text("Select this furnace")
+            .clicked()
+    }
+
     fn center_mode(&self) -> CenterMode {
         if self.state().is_operating() && self.run_start.is_some() {
             CenterMode::Run
@@ -1839,6 +2749,13 @@ impl App {
         } else {
             CenterMode::Edit
         }
+    }
+
+    /// The controller reports Run or Hold.
+    fn operating(&self) -> bool {
+        self.latest
+            .as_ref()
+            .is_some_and(|s| s.run_state.is_operating())
     }
 
     /// The editor's recipe when it is the program running on the controller.
@@ -2074,136 +2991,322 @@ impl App {
         issues.first().map(|i| format!("Fix: {i}"))
     }
 
-    fn program_card(&mut self, ui: &mut egui::Ui) {
+    /// The centre's control bar. First line (always): program, editor
+    /// state, Run/Hold/Stop, log and Emergency stop. Second line (unless
+    /// collapsed): name, profile, Save and Revert. Emergency stop stays
+    /// enabled under API control; everything else follows `locked`.
+    /// Centre top: a Program card (number, state, name, profile, Save) and a
+    /// Run card (state, Run/Hold/Stop, log, Emergency stop) beside it.
+    fn control_bar(&mut self, ui: &mut egui::Ui, locked: bool) {
         let info = self.info();
-        egui::Frame::new()
-            .stroke(Stroke::new(0.7_f32, BORDER))
-            .corner_radius(10)
-            .inner_margin(egui::Margin::same(14))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                // Narrow center (minimum window): stack Program above Log/Run so
-                // every Run button, Reset included, stays visible.
-                if ui.available_width() < NARROW_CARD {
-                    section_title(ui, "Program");
-                    ui.add_space(6.0);
-                    self.program_form(ui, &info);
-                    ui.add_space(4.0);
-                    self.run_group(ui);
-                    ui.add_space(6.0);
-                    self.log_group(ui);
-                    return;
-                }
-                ui.horizontal_top(|ui| {
-                    let form_w = (ui.available_width() * 0.48).max(330.0);
-                    ui.vertical(|ui| {
-                        ui.set_width(form_w);
-                        ui.set_min_height(140.0);
-                        section_title(ui, "Program");
-                        ui.add_space(6.0);
-                        self.program_form(ui, &info);
+        let gap = 10.0;
+        let run_w = 300.0;
+        let program_w = (ui.available_width() - run_w - gap).max(320.0);
+        let min_h = 118.0;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.allocate_ui_with_layout(
+                Vec2::new(program_w, 0.0),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    card(ui, |ui| {
+                        ui.set_min_height(min_h);
+                        ui.add_enabled_ui(!locked, |ui| {
+                            ui.horizontal(|ui| {
+                                section_title(ui, "Program");
+                                ui.add_space(4.0);
+                                self.program_picker(ui, &info);
+                                self.busy_note(ui);
+                            });
+                            ui.add_space(4.0);
+                            self.program_details(ui, &info);
+                        });
                     });
-                    ui.add_space(8.0);
-                    ui.vertical(|ui| {
-                        ui.set_width(ui.available_width());
-                        ui.set_min_height(140.0);
-                        self.log_group(ui);
-                        ui.add_space(8.0);
-                        self.run_group(ui);
+                },
+            );
+            ui.allocate_ui_with_layout(Vec2::new(run_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                card(ui, |ui| {
+                    ui.set_min_height(min_h);
+                    ui.horizontal(|ui| {
+                        section_title(ui, "Run");
+                        let (text, color) = self.run_status();
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new(text).color(color));
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.add_enabled_ui(!locked, |ui| {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), 30.0),
+                            Layout::right_to_left(Align::Center),
+                            |ui| self.run_buttons(ui),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.add_enabled_ui(!locked, |ui| self.log_button(ui));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            self.emergency_button(ui);
+                        });
                     });
                 });
             });
+        });
     }
 
-    /// The program number works like an open document: choosing a number
-    /// loads that program, edits are saved back to it with Save.
-    fn program_form(&mut self, ui: &mut egui::Ui, info: &ControllerInfo) {
+    /// "Running · 2/3", "Held", "Stopped" … for the Run card.
+    fn run_status(&self) -> (String, Color32) {
+        if !self.connected() {
+            return ("Not connected".into(), MUTED);
+        }
+        let Some(s) = self.latest.as_ref() else {
+            return ("—".into(), MUTED);
+        };
+        let seg = |s: &Snapshot| match (s.segment, self.running_recipe()) {
+            (Some(n), Some(r)) => format!(" · segment {n}/{}", r.segments.len()),
+            (Some(n), None) => format!(" · segment {n}"),
+            _ => String::new(),
+        };
+        match s.run_state {
+            RunState::Running | RunState::Wait | RunState::Standby => {
+                (format!("Running{}", seg(s)), AMBER)
+            }
+            RunState::Hold => (format!("Held{}", seg(s)), AMBER),
+            RunState::End => ("Ended".into(), PLOT_BLUE),
+            RunState::Reset => ("Stopped".into(), MUTED),
+            other => (state_text(other).into(), ERROR),
+        }
+    }
+
+    fn emergency_button(&mut self, ui: &mut egui::Ui) {
+        let label = if self.stations.len() > 1 {
+            format!("Emergency stop {}", self.prefs.name)
+        } else {
+            "Emergency stop".to_string()
+        };
+        if ui
+            .add_enabled(self.connected(), stop_button(&label))
+            .on_hover_text(format!("Stop the program and the control output now ({EMERGENCY_KEY}). Always available while connected, also under API control."))
+            .on_disabled_hover_text("Not connected: stop the program on the controller's front panel")
+            .clicked()
+        {
+            self.emergency_stop("button");
+        }
+    }
+
+    /// Program number (opens it like a document) and the editor state.
+    fn program_picker(&mut self, ui: &mut egui::Ui, info: &ControllerInfo) {
+        let idle = self.busy.is_none() && self.pending_run.is_none();
+        let n = self.prefs.program;
+        let mut choice = n;
+        ui.add_enabled_ui(idle, |ui| {
+            egui::ComboBox::from_id_salt("program-no")
+                .width(56.0)
+                .selected_text(format!("{n}"))
+                .show_ui(ui, |ui| {
+                    for k in 1..=info.program_count {
+                        ui.selectable_value(&mut choice, k, format!("Program {k}"));
+                    }
+                })
+                .response
+                .on_hover_text("Choose a program to show, edit and run");
+        });
+        if choice != n {
+            self.switch_program(choice);
+        }
+        let (text, color) = self.editor_status();
+        ui.label(RichText::new(text).color(color));
+        // The controller holds another program, or Run is switching to it.
+        let selected = self.latest.as_ref().and_then(|s| s.program);
+        if let Some((p, _)) = self.pending_run {
+            ui.label(
+                RichText::new(format!("Switching to program {p}…"))
+                    .small()
+                    .color(AMBER),
+            );
+        } else if self.connected() && selected.is_some() && selected != Some(n as i32) {
+            ui.label(
+                RichText::new(format!(
+                    "Controller: program {}",
+                    selected.unwrap_or_default()
+                ))
+                .small()
+                .color(AMBER),
+            );
+        }
+    }
+
+    /// Busy spinner or write progress after the program picker.
+    fn busy_note(&self, ui: &mut egui::Ui) {
+        if let Some((done, total, msg)) = &self.progress {
+            ui.add(
+                egui::ProgressBar::new(*done as f32 / (*total).max(1) as f32)
+                    .text(msg.as_str())
+                    .desired_width(180.0)
+                    .desired_height(16.0),
+            );
+        } else if let Some(busy) = &self.busy {
+            ui.spinner();
+            ui.label(RichText::new(busy).small().color(MUTED));
+        }
+    }
+
+    /// Recipe name and profile summary, then Save and Revert.
+    fn program_details(&mut self, ui: &mut egui::Ui, info: &ControllerInfo) {
         let connected = self.connected();
         let idle = self.busy.is_none() && self.pending_run.is_none();
         let n = self.prefs.program;
         let saved = self.editor_matches(n);
         let write_block = self.write_block_reason();
-        egui::Grid::new("program-form")
-            .num_columns(2)
-            .spacing([10.0, 8.0])
-            .show(ui, |ui| {
-                form_label(ui, "Program", 64.0);
-                ui.horizontal(|ui| {
-                    let mut choice = n;
-                    ui.add_enabled_ui(idle, |ui| {
-                    egui::ComboBox::from_id_salt("program-no")
-                        .width(64.0)
-                        .selected_text(format!("{n}"))
-                        .show_ui(ui, |ui| {
-                            for k in 1..=info.program_count {
-                                ui.selectable_value(&mut choice, k, format!("Program {k}"));
-                            }
-                        })
-                        .response
-                        .on_hover_text("Choose a program to show, edit and run");
-                    });
-                    if choice != n {
-                        self.switch_program(choice);
-                    }
-                    let (text, color) = self.editor_status();
-                    ui.label(RichText::new(text).color(color));
-                });
-                ui.end_row();
-                form_label(ui, "Name", 64.0);
-                if ui
-                    .add(egui::TextEdit::singleline(&mut self.recipe.name).desired_width(230.0).hint_text("Recipe name"))
-                    .changed()
-                {
-                    self.dirty = true;
-                    self.file_name.clear();
-                }
-                ui.end_row();
-                form_label(ui, "Profile", 64.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(self.summary(info));
-                    if let Some(extra) = chain_note(&self.recipe) {
-                        ui.label(RichText::new(extra).color(AMBER));
-                    }
-                    if let Some(jump) = self.jump_note(info) {
-                        let size = info
-                            .pv_start
-                            .jump(&self.recipe, self.reset_pv(), SP_JUMP_WARN)
-                            .unwrap_or_default();
-                        ui.label(RichText::new(format!("SP jump {size:+.0}")).color(AMBER))
-                            .on_hover_text(jump);
-                    }
-                });
-                ui.end_row();
-                ui.label("");
-                ui.horizontal(|ui| {
-                    // Always shown, enabled only with something to save, so the
-                    // card does not move while editing.
-                    let block = if saved { Some("Nothing to save".to_string()) } else { write_block.clone() };
-                    let save = ui
-                        .add_enabled(
-                            block.is_none(),
-                            primary_button(&format!("Save to program {n}…")).min_size(Vec2::new(150.0, 24.0)),
-                        )
-                        .on_hover_text("Write the editor into this program on the controller, then read it back to verify");
-                    let save = match &block {
-                        Some(reason) => save.on_disabled_hover_text(reason.as_str()),
-                        None => save,
-                    };
-                    if save.clicked() {
-                        self.confirm = Some(Confirm::Write(n));
-                    }
-                    let can_revert = !saved && connected && idle;
-                    if ui
-                        .add_enabled(can_revert, egui::Button::new("Revert").min_size(Vec2::new(72.0, 24.0)))
-                        .on_hover_text(format!("Discard the edits and load program {n} again"))
-                        .on_disabled_hover_text(if connected { "No edits" } else { "Connect first" })
-                        .clicked()
-                    {
-                        self.worker.send(Request::ReadProgram(n));
-                    }
-                });
-                ui.end_row();
-            });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Name").color(MUTED));
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.recipe.name)
+                        .desired_width((ui.available_width() - 4.0).min(320.0))
+                        .hint_text("Recipe name"),
+                )
+                .changed()
+            {
+                self.dirty = true;
+                self.file_name.clear();
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(self.summary(info)).color(MUTED));
+            if let Some(extra) = chain_note(&self.recipe) {
+                ui.label(RichText::new(extra).color(AMBER));
+            }
+            if let Some(jump) = self.jump_note(info) {
+                let size = info
+                    .pv_start
+                    .jump(&self.recipe, self.reset_pv(), SP_JUMP_WARN)
+                    .unwrap_or_default();
+                ui.label(RichText::new(format!("SP jump {size:+.0}")).color(AMBER))
+                    .on_hover_text(jump);
+            }
+        });
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            // Always shown, enabled only with something to save, so the
+            // card does not move while editing.
+            let block = if saved {
+                Some("Nothing to save".to_string())
+            } else {
+                write_block
+            };
+            let save = ui
+                .add_enabled(block.is_none(), primary_button(&format!("Save to program {n}…")))
+                .on_hover_text("Write the editor into this program on the controller, then read it back to verify");
+            let save = match &block {
+                Some(reason) => save.on_disabled_hover_text(reason.as_str()),
+                None => save,
+            };
+            if save.clicked() {
+                self.confirm = Some(Confirm::Write(n));
+            }
+            let can_revert = !saved && connected && idle;
+            if ui
+                .add_enabled(can_revert, egui::Button::new("Revert"))
+                .on_hover_text(format!("Discard the edits and load program {n} again"))
+                .on_disabled_hover_text(if connected { "No edits" } else { "Connect first" })
+                .clicked()
+            {
+                self.worker.send(Request::ReadProgram(n));
+            }
+        });
+    }
+
+    /// Start or stop the CSV log; the folder and row count are in the tooltip.
+    fn log_button(&mut self, ui: &mut egui::Ui) {
+        let folder = self.prefs.log_dir.display().to_string();
+        if let Some(path) = &self.logging {
+            let tip = format!(
+                "Recording {} · {} rows\nStop the CSV log",
+                path.display(),
+                self.log_rows
+            );
+            if ui
+                .add(stop_button(&format!("● REC {}", self.log_rows)))
+                .on_hover_text(tip)
+                .clicked()
+            {
+                self.worker.send(Request::StopLog);
+            }
+        } else if ui
+            .add_enabled(self.connected(), egui::Button::new("Start log"))
+            .on_hover_text(format!(
+                "Record a CSV row every {:.1} s to {folder}",
+                self.prefs.interval_s
+            ))
+            .on_disabled_hover_text("Connect first")
+            .clicked()
+        {
+            let now = OffsetDateTime::now_utc().to_offset(self.offset);
+            let path = self.log_path(now);
+            self.worker.send(Request::StartLog(path));
+        }
+    }
+
+    /// Stop, Hold/Resume and Run (right to left).
+    fn run_buttons(&mut self, ui: &mut egui::Ui) {
+        let connected = self.connected();
+        let state = self.state();
+        let idle = self.busy.is_none() && self.pending_run.is_none();
+        let n = self.prefs.program;
+        let matches = self.editor_matches(n);
+        let size = Vec2::new(84.0, 28.0);
+        // Stop stays reachable whenever connected, even while busy.
+        if ui
+            .add_enabled(
+                connected && (state != RunState::Reset || self.pending_run.is_some()),
+                stop_button("Stop").min_size(size),
+            )
+            .on_hover_text("Stop the program and the control output (controller Reset)")
+            .clicked()
+        {
+            self.pending_run = None;
+            self.worker.send(Request::Run(RunCommand::Reset));
+        }
+        let operating = connected && self.busy.is_none() && state.is_operating();
+        // Hold pauses the program timer only; heating continues at the
+        // current SP. Advance is not offered (a misclick could skip to a
+        // later segment); the API and CLI still provide it.
+        if state == RunState::Hold {
+            if ui
+                .add_enabled(operating, primary_button("Resume").min_size(size))
+                .on_hover_text("Continue the program timer from where it was held")
+                .clicked()
+            {
+                self.worker.send(Request::Run(RunCommand::ReleaseHold));
+            }
+        } else if ui
+            .add_enabled(operating, egui::Button::new("Hold").min_size(size))
+            .on_hover_text("Pause the program timer and keep the current SP. Heating continues; use Stop to turn it off.")
+            .clicked()
+        {
+            self.worker.send(Request::Run(RunCommand::Hold));
+        }
+        let can_run = connected && idle && state == RunState::Reset && matches;
+        let reason = if !connected {
+            "Connect first".to_string()
+        } else if state == RunState::End {
+            "Program ended: Stop first, then Run".to_string()
+        } else if state != RunState::Reset {
+            "A program is already running".to_string()
+        } else if !matches {
+            format!("Save program {n} first: Run starts only what the editor shows")
+        } else {
+            "Busy".to_string()
+        };
+        if ui
+            .add_enabled(can_run, primary_button(&format!("Run {n}…")).min_size(size))
+            .on_hover_text(format!("Start program {n} on the controller"))
+            .on_disabled_hover_text(reason)
+            .clicked()
+        {
+            self.confirm = Some(Confirm::Run(n));
+        }
     }
 
     /// Show another program: load it now, or ask first when the editor holds
@@ -2219,216 +3322,6 @@ impl App {
         }
     }
 
-    fn group<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-        egui::Frame::new()
-            .stroke(Stroke::new(0.7_f32, BORDER))
-            .corner_radius(10)
-            .inner_margin(egui::Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(title).size(13.0));
-                    add(ui)
-                })
-                .inner
-            })
-            .inner
-    }
-
-    fn log_group(&mut self, ui: &mut egui::Ui) {
-        let connected = self.connected();
-        Self::group(ui, "Log", |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Directory").color(MUTED));
-                ui.add_sized(
-                    [(ui.available_width() - 108.0).max(40.0), 24.0],
-                    egui::Label::new(
-                        RichText::new(short_path(&self.prefs.log_dir, 30))
-                            .monospace()
-                            .small(),
-                    )
-                    .truncate(),
-                )
-                .on_hover_text(self.prefs.log_dir.display().to_string());
-                if self.logging.is_some() {
-                    if ui
-                        .add_sized([100.0, 24.0], stop_button("Stop log"))
-                        .clicked()
-                    {
-                        self.worker.send(Request::StopLog);
-                    }
-                } else if ui
-                    .add_enabled(
-                        connected,
-                        primary_button("Start log").min_size(Vec2::new(100.0, 24.0)),
-                    )
-                    .on_disabled_hover_text("Connect first")
-                    .clicked()
-                {
-                    let now = OffsetDateTime::now_utc().to_offset(self.offset);
-                    let path = self.prefs.log_dir.join(logger::default_file_name(now));
-                    self.worker.send(Request::StartLog(path));
-                }
-            });
-            let text = match &self.logging {
-                Some(path) => format!(
-                    "Recording {} · {} rows",
-                    path.file_name().unwrap_or_default().to_string_lossy(),
-                    self.log_rows
-                ),
-                None => format!(
-                    "Not recording · saves CSV every {:.1} s",
-                    self.prefs.interval_s
-                ),
-            };
-            ui.horizontal(|ui| {
-                // Reserved slot: the REC badge never shifts the text.
-                if self.logging.is_some() {
-                    badge(ui, "REC", STOP);
-                } else {
-                    ui.add_space(0.0);
-                }
-                ui.label(
-                    RichText::new(text)
-                        .small()
-                        .color(if self.logging.is_some() { TEXT } else { MUTED }),
-                );
-            });
-        });
-    }
-
-    fn run_group(&mut self, ui: &mut egui::Ui) {
-        let connected = self.connected();
-        let state = self.state();
-        let idle = self.busy.is_none() && self.pending_run.is_none();
-        let selected = self.latest.as_ref().and_then(|s| s.program);
-        let n = self.prefs.program;
-        let matches = self.editor_matches(n);
-        Self::group(ui, "Run", |ui| {
-            let w = ((ui.available_width() - 16.0) / 3.0).clamp(48.0, 160.0);
-            let size = Vec2::new(w, 26.0);
-            ui.horizontal(|ui| {
-                let can_run = connected && idle && state == RunState::Reset && matches;
-                let reason = if !connected {
-                    "Connect first".to_string()
-                } else if state == RunState::End {
-                    "Program ended: Stop first, then Run".to_string()
-                } else if state != RunState::Reset {
-                    "A program is already running".to_string()
-                } else if !matches {
-                    format!("Save program {n} first: Run starts only what the editor shows")
-                } else {
-                    "Busy".to_string()
-                };
-                if ui
-                    .add_enabled(can_run, primary_button(&format!("Run {n}…")).min_size(size))
-                    .on_hover_text(format!("Start program {n} on the controller"))
-                    .on_disabled_hover_text(reason)
-                    .clicked()
-                {
-                    self.confirm = Some(Confirm::Run(n));
-                }
-                let operating = connected && self.busy.is_none() && state.is_operating();
-                // Hold pauses the program timer only; heating continues at the
-                // current SP. Advance is not offered (a misclick could skip to
-                // a later segment); the API and CLI still provide it.
-                if state == RunState::Hold {
-                    if ui
-                        .add_enabled(operating, primary_button("Resume").min_size(size))
-                        .on_hover_text("Continue the program timer from where it was held")
-                        .clicked()
-                    {
-                        self.worker.send(Request::Run(RunCommand::ReleaseHold));
-                    }
-                } else if ui
-                    .add_enabled(operating, egui::Button::new("Hold").min_size(size))
-                    .on_hover_text("Pause the program timer and keep the current SP. Heating continues; use Stop to turn it off.")
-                    .clicked()
-                {
-                    self.worker.send(Request::Run(RunCommand::Hold));
-                }
-                // Stop stays reachable whenever connected, even while busy.
-                if ui
-                    .add_enabled(connected && (state != RunState::Reset || self.pending_run.is_some()), stop_button("Stop").min_size(size))
-                    .on_hover_text("Stop the program and the control output (controller Reset)")
-                    .clicked()
-                {
-                    self.pending_run = None;
-                    self.worker.send(Request::Run(RunCommand::Reset));
-                }
-            });
-            let sel = selected.map(|p| p.to_string()).unwrap_or("—".into());
-            let (text, color) = if let Some((p, _)) = self.pending_run {
-                (format!("Switching to program {p}…"), AMBER)
-            } else if connected && selected.is_some() && selected != Some(n as i32) {
-                (format!("Controller: program {sel}"), AMBER)
-            } else {
-                (String::new(), MUTED)
-            };
-            ui.label(RichText::new(text).small().color(color));
-        });
-    }
-
-    /// One-line measurement status (family status row) with plot controls.
-    fn status_row(&mut self, ui: &mut egui::Ui, plot_controls: bool) {
-        let s = self.latest.clone();
-        // Plot controls are laid out first so a narrow window clips the status
-        // text, never the controls.
-        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 26.0), Layout::right_to_left(Align::Center), |ui| {
-            if ui
-                .add_enabled(self.connected(), stop_button("Emergency stop"))
-                .on_hover_text(format!("Stop the program and the control output now ({EMERGENCY_KEY}). Always available while connected, also under API control."))
-                .on_disabled_hover_text("Not connected: stop the program on the controller's front panel")
-                .clicked()
-            {
-                self.emergency_stop("button");
-            }
-            ui.add_space(8.0);
-            if plot_controls {
-                ui.checkbox(&mut self.follow, "Follow")
-                    .on_hover_text("Keep the whole run in view; dragging the plot turns this off, double-click turns it on");
-                ui.add_space(8.0);
-            }
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            let item = |ui: &mut egui::Ui, k: &str, v: String| {
-                ui.label(RichText::new(k).color(MUTED));
-                ui.label(v);
-                ui.add_space(14.0);
-            };
-            item(ui, "Status", s.as_ref().map(|s| state_text(s.run_state).to_string()).unwrap_or("Idle".into()));
-            let operating = s.as_ref().is_some_and(|s| s.run_state.is_operating());
-            item(
-                ui,
-                "Segment",
-                match (s.as_ref().and_then(|s| s.segment), operating) {
-                    (Some(seg), true) => format!("{seg}"),
-                    _ => "—".into(),
-                },
-            );
-            item(
-                ui,
-                "Elapsed",
-                s.as_ref()
-                    .filter(|_| operating)
-                    .and_then(|s| s.program_elapsed_s)
-                    .map(e5ar::format_duration)
-                    .unwrap_or("—".into()),
-            );
-            if let Some((done, total, msg)) = &self.progress {
-                ui.add(
-                    egui::ProgressBar::new(*done as f32 / (*total).max(1) as f32)
-                        .text(msg.as_str())
-                        .desired_width(220.0)
-                        .desired_height(16.0),
-                );
-            } else if let Some(busy) = &self.busy {
-                ui.spinner();
-                ui.label(RichText::new(busy).color(MUTED));
-            }
-            });
-        });
-    }
-
     /// Center plot: the current program run, or the last finished one.
     /// Live values outside a run are in the Furnace panel's sparkline.
     fn trend_plot(&mut self, ui: &mut egui::Ui) {
@@ -2438,15 +3331,18 @@ impl App {
             .map(|start| (start, None))
             .or(self.last_run.map(|(start, end)| (start, Some(end))));
         let Some((start, end)) = window else {
-            let rect = ui.available_rect_before_wrap();
-            ui.allocate_rect(rect, egui::Sense::hover());
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "The plot shows a program run from Run to its end.\nLive values are in the Furnace panel.",
+            let size = Vec2::new(ui.available_width(), ui.available_height().max(40.0));
+            let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+            // Wrapped to the plot's width: in side-by-side columns it is narrow.
+            let galley = ui.painter().layout(
+                "The plot shows a program run from Run to its end.\nLive values are in the Furnace panel."
+                    .to_string(),
                 egui::FontId::proportional(14.0),
                 MUTED,
+                (rect.width() - 24.0).max(60.0),
             );
+            let pos = rect.center() - galley.size() / 2.0;
+            ui.painter().galley(pos, galley, MUTED);
             return;
         };
         let in_run = |t: f64| t >= start - 1e-6 && end.is_none_or(|e| t <= e + 1e-6);
@@ -2474,8 +3370,10 @@ impl App {
             }
         );
         let unit = info.unit_label().to_string();
-        let mut plot = Plot::new("trend")
-            .legend(Legend::default().position(egui_plot::Corner::RightTop))
+        // IV rule: auto-fit until the user drags or box-zooms; double-click
+        // restores it. The wheel never scrolls the plot.
+        let plot = Plot::new(("trend", self.sel, start.to_bits()))
+            .legend(Legend::default().background_alpha(0.45))
             .x_axis_label(if simulated {
                 "Program time (min, simulated)"
             } else {
@@ -2486,11 +3384,11 @@ impl App {
             .allow_scroll(false)
             .include_x(0.0)
             .include_y(0.0)
+            .allow_drag(true)
+            .allow_boxed_zoom(true)
+            .auto_bounds(true)
             .height(ui.available_height());
-        if self.follow {
-            plot = plot.auto_bounds(true);
-        }
-        let response = plot.show(ui, |p| {
+        plot.show(ui, |p| {
             if show_profile {
                 let pts: PlotPoints = self
                     .recipe
@@ -2513,12 +3411,6 @@ impl App {
             );
             p.line(Line::new("PV", pv).color(PV_COLOR).width(2.0_f32));
         });
-        if response.response.dragged() {
-            self.follow = false;
-        }
-        if response.response.double_clicked() {
-            self.follow = true;
-        }
     }
 
     /// Height the segment editor needs: title, rows, add buttons, options
@@ -2604,6 +3496,7 @@ impl App {
                                         }
                                     }
                                     ui.end_row();
+                                    let mut edited = false;
                                     for (i, seg) in self.recipe.segments.iter_mut().enumerate() {
                                         let bad = issue_for(i + 1);
                                         let num = ui.label(
@@ -2626,19 +3519,19 @@ impl App {
                                             // DragValue only rounds the display; keep the value
                                             // at the controller's resolution so Write accepts it.
                                             seg.sp = round_to(seg.sp, info.scale());
-                                            self.dirty = true;
+                                            edited = true;
                                         }
                                         let time = time_editor(ui, info.time_unit, &mut seg.time_s);
                                         editing |= time.has_focus() || time.dragged();
                                         if time.changed() {
-                                            self.dirty = true;
+                                            edited = true;
                                         }
                                         if ui
                                             .checkbox(&mut seg.wait, "")
                                             .on_hover_text("Wait: hold the segment end until PV enters the wait band")
                                             .changed()
                                         {
-                                            self.dirty = true;
+                                            edited = true;
                                         }
                                         // Rate (editable: sets Time), Hold or Step, then the end time.
                                         let delta = seg.sp - prev_sp;
@@ -2693,7 +3586,7 @@ impl App {
                                                     let t = ((t / res).round() * res).clamp(res, max_t);
                                                     if (t - seg.time_s).abs() > 1e-9 {
                                                         seg.time_s = t;
-                                                        self.dirty = true;
+                                                        edited = true;
                                                     }
                                                 }
                                             }
@@ -2742,6 +3635,9 @@ impl App {
                                         prev_sp = seg.sp;
                                         elapsed += seg.time_s;
                                         ui.end_row();
+                                    }
+                                    if edited {
+                                        self.dirty = true;
                                     }
                                 });
                             // Add buttons right under the last row, where the next row goes.
@@ -2894,6 +3790,13 @@ impl App {
                                 ui.label(
                                     RichText::new(&m.time).size(10.5).monospace().color(MUTED),
                                 );
+                                if let Some((name, i)) = &m.station {
+                                    ui.label(
+                                        RichText::new(format!("[{name}]"))
+                                            .strong()
+                                            .color(station_color(*i)),
+                                    );
+                                }
                                 ui.label(RichText::new(&m.text).color(color));
                             });
                         }
@@ -3320,7 +4223,7 @@ impl App {
             ui.set_width(420.0);
             match confirm {
                 Confirm::Write(n) => {
-                    ui.heading(format!("Save to program {n}?"));
+                    ui.heading(format!("Save to program {n}{}?", self.on_furnace()));
                     ui.add_space(4.0);
                     ui.label(format!("“{}” · {}", self.recipe.name, self.summary(&info)));
                     if let Some(extra) = chain_note(&self.recipe) {
@@ -3366,7 +4269,7 @@ impl App {
                 }
                 Confirm::Run(n) => {
                     let p = *n as i32;
-                    ui.heading(format!("Run program {p}?"));
+                    ui.heading(format!("Run program {p}{}?", self.on_furnace()));
                     ui.add_space(4.0);
                     if selected != Some(p) {
                         ui.label(format!(
@@ -3505,7 +4408,7 @@ impl App {
                 Some(Confirm::Run(n)) => {
                     if self.logging.is_none() && self.start_log_on_run {
                         let now = OffsetDateTime::now_utc().to_offset(self.offset);
-                        let path = self.prefs.log_dir.join(logger::default_file_name(now));
+                        let path = self.log_path(now);
                         self.worker.send(Request::StartLog(path));
                     }
                     self.trip = None;

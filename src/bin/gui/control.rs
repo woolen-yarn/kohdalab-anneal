@@ -942,7 +942,9 @@ impl App {
                         speed: self.prefs.sim_speed,
                     }
                 } else {
-                    Source::Usb
+                    Source::Usb {
+                        port: Some(self.prefs.port.clone()).filter(|p| !p.is_empty()),
+                    }
                 };
                 self.link = Link::Connecting;
                 self.tagged(
@@ -1002,7 +1004,7 @@ impl App {
                     return fail("invalid_request", "Already logging");
                 }
                 let now = OffsetDateTime::now_utc().to_offset(self.offset);
-                let path = self.prefs.log_dir.join(logger::default_file_name(now));
+                let path = self.log_path(now);
                 self.tagged(
                     "start_log",
                     Request::StartLog(path.clone()),

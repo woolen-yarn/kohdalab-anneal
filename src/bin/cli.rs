@@ -27,6 +27,10 @@ struct Cli {
     /// E5AR-T unit number.
     #[arg(long, global = true, default_value_t = 1)]
     node: u8,
+    /// USB port of the bridge (as `usb` lists it, e.g. 3-2.1, or COM3 on
+    /// Windows); needed when several furnaces are connected.
+    #[arg(long, global = true)]
+    port: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -93,13 +97,13 @@ fn open(cli: &Cli) -> Result<Client, String> {
     let link: Box<dyn Link> = if cli.sim {
         Box::new(SimLink::new(1.0))
     } else {
-        open_usb()?
+        open_usb(cli.port.as_deref())?
     };
     Ok(Client::new(link, cli.node))
 }
 
-fn open_usb() -> Result<Box<dyn Link>, String> {
-    kohdalab_anneal::transport::open_rear_usb().map_err(|e| e.to_string())
+fn open_usb(port: Option<&str>) -> Result<Box<dyn Link>, String> {
+    kohdalab_anneal::transport::open_rear_usb_at(port).map_err(|e| e.to_string())
 }
 
 fn require_yes(yes: bool, what: &str) -> Result<(), String> {
@@ -141,7 +145,8 @@ fn list_usb() -> Result<(), String> {
             format!("not usable: {WINDOWS_DRIVER_HINT}")
         };
         println!(
-            "0590:001C  {}  {}  serial {}  driver {}  {state}",
+            "0590:001C  port {}  ({})  {}  serial {}  driver {}  {state}",
+            b.port,
             b.location,
             b.product.as_deref().unwrap_or("-"),
             b.serial.as_deref().unwrap_or("-"),

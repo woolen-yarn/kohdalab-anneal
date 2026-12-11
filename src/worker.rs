@@ -18,10 +18,15 @@ use crate::safety::{self, PeakGuard, RunawayDetector, StallDetector};
 use crate::sim::SimLink;
 use crate::transport::Link;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Source {
-    Usb,
-    Simulation { speed: f64 },
+    /// Rear USB bridge; `port` picks one when several are connected.
+    Usb {
+        port: Option<String>,
+    },
+    Simulation {
+        speed: f64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -352,13 +357,13 @@ impl Worker {
     }
 
     fn open(source: Source, node: u8) -> Result<Connection, String> {
-        let link: Box<dyn Link> = match source {
-            Source::Simulation { speed } => Box::new(SimLink::new(speed)),
-            Source::Usb => open_usb()?,
+        let link: Box<dyn Link> = match &source {
+            Source::Simulation { speed } => Box::new(SimLink::new(*speed)),
+            Source::Usb { port } => open_usb(port.as_deref())?,
         };
         let time_scale = match source {
             Source::Simulation { speed } => speed,
-            Source::Usb => 1.0,
+            Source::Usb { .. } => 1.0,
         };
         let mut client = Client::new(link, node);
         let info = e5ar::read_info(&mut client).map_err(|e| e.to_string())?;
@@ -451,7 +456,7 @@ impl Worker {
     fn lose_contact(&mut self, reason: String) {
         let Some(conn) = self.conn.take() else { return };
         self.reconnect = Some(Reconnect {
-            source: conn.source,
+            source: conn.source.clone(),
             node: conn.node,
             next: Instant::now() + RECONNECT_EVERY,
             attempts: 0,
@@ -472,7 +477,7 @@ impl Worker {
         };
         r.attempts += 1;
         r.next = Instant::now() + RECONNECT_EVERY;
-        let (source, node, attempts) = (r.source, r.node, r.attempts);
+        let (source, node, attempts) = (r.source.clone(), r.node, r.attempts);
         match Self::open(source, node) {
             Ok(conn) => {
                 self.reconnect = None;
@@ -721,8 +726,8 @@ impl Worker {
     }
 }
 
-fn open_usb() -> Result<Box<dyn Link>, String> {
-    crate::transport::open_rear_usb().map_err(|e| e.to_string())
+fn open_usb(port: Option<&str>) -> Result<Box<dyn Link>, String> {
+    crate::transport::open_rear_usb_at(port).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

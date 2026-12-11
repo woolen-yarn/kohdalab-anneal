@@ -158,23 +158,6 @@ pub fn section_title(ui: &mut egui::Ui, text: &str) {
     ui.label(egui::RichText::new(text).size(13.0).strong().color(TEXT));
 }
 
-/// A labelled filled badge with white text.
-pub fn badge(ui: &mut egui::Ui, text: &str, fill: Color32) -> egui::Response {
-    egui::Frame::new()
-        .fill(fill)
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(egui::Margin::symmetric(6, 1))
-        .show(ui, |ui| {
-            ui.label(
-                egui::RichText::new(text)
-                    .size(10.5)
-                    .strong()
-                    .color(Color32::WHITE),
-            )
-        })
-        .response
-}
-
 pub fn primary_button(text: &str) -> egui::Button<'_> {
     egui::Button::new(egui::RichText::new(text).color(Color32::WHITE)).fill(PRIMARY)
 }

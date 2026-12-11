@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Up to three furnaces in one window: a card per furnace with its live value and its own Stop, a selector above the centre panels, log lines tagged with the furnace, one CSV per furnace. Emergency stop acts on the selected furnace. Each furnace's bridge is chosen by USB port (`--port` in the CLI). / 1つの画面で最大3台の炉を扱えます。非常停止は選択中の炉のみ。
+- Furnace labels, collapsible furnace cards and Settings, and a Single / Side by side layout that shows up to three run plots in columns. / 炉のラベル、カードの折りたたみ、プロットを最大3枚並べるレイアウト切り替え。
+- **View: Full | Monitor** (top of the left rail). Monitor hides the centre and shows one column per furnace: live value, plot, SP/MV, run progress (segment, time left, expected end) and Stop. Switching only changes the view; runs, logging and the controllers are untouched. The furnace card shows run progress in both views. / 中央パネルを隠す Monitor 表示。炉ごとに温度・グラフ・レシピ進行・Stop を並べます。切り替えで運転や記録は止まりません。
+- The centre top is a Program card (number, state, name, profile, Save/Revert) and a Run card (state and segment, Run/Hold/Stop, log, Emergency stop) side by side. Every furnace has the same card (family live monitor: PV tags, value, output bar, live plot, a reserved status line with run progress), sized so three fit in the left rail; ▸ opens Device, SP/MV and alarms. Running cards are tinted amber with a RUNNING chip, stopped cards plain, disconnected cards flat with OFFLINE; the selected card has the blue outline. Connect is on each card (Stop once connected); Disconnect is in Device. / 中央上部を Program・Run の2枚に。炉カードは全台同じ形・同じ大きさで、稼働中・停止中・未接続で見た目が変わります。接続は各カードから。
+- Live monitor and run plot follow the IV/TRKR layout: LIVE/STALE/HELD/WAITING, output bar, “updated … s ago”; the Follow checkbox is gone (drag or box-zoom to look around, double-click to fit). / ライブ表示とグラフを IV/TRKR に揃えました。
+
 ## 0.2.0 — 2026-12-11
 
 - Windows x64: Setup and portable ZIP. The furnace bridge needs a driver: the OMRON K3SC USB driver (the app uses its virtual COM port, 9600 7E2) or WinUSB; the app explains this when neither is installed. Binaries include the C runtime. / Windows 版（Setup・ZIP）。炉の USB には OMRON の K3SC ドライバー（仮想 COM ポート）か WinUSB が必要です。
