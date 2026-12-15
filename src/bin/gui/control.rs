@@ -316,7 +316,7 @@ pub struct Api {
     jobs: VecDeque<Job>,
     next_tag: u64,
     /// A Reset sent by stop/release/lease loss is awaiting a Reset sample.
-    reset_pending: bool,
+    reset_requested: Option<Instant>,
 }
 
 impl Api {
@@ -328,7 +328,7 @@ impl Api {
             used: VecDeque::new(),
             jobs: VecDeque::new(),
             next_tag: 1,
-            reset_pending: false,
+            reset_requested: None,
         }
     }
 
@@ -477,7 +477,7 @@ impl App {
     /// Reset from the API banner or `stop`: marks running program jobs.
     pub(super) fn api_reset(&mut self) {
         if let Some(api) = self.api.as_mut() {
-            api.reset_pending = true;
+            api.reset_requested = Some(Instant::now());
             for job in api.jobs.iter_mut() {
                 if let Some(w) = job.program.as_mut() {
                     w.stop_requested = true;
@@ -565,15 +565,18 @@ impl App {
     }
 
     fn cleanup(&self) -> &'static str {
-        match &self.api {
-            Some(api) if api.reset_pending => {
-                if self.state().is_operating() {
-                    "pending"
-                } else {
-                    "verified"
-                }
-            }
-            _ => "not_required",
+        let Some(sent) = self.api.as_ref().and_then(|api| api.reset_requested) else {
+            return "not_required";
+        };
+        // A dropped link or an old Reset sample cannot verify a new stop.
+        if self.fresh_reading()
+            && self.latest_at.is_some_and(|at| at > sent)
+            && self.state() == RunState::Reset
+            && self.latest.as_ref().is_some_and(|s| s.mv == Some(0.0))
+        {
+            "verified"
+        } else {
+            "pending"
         }
     }
 
@@ -624,6 +627,12 @@ impl App {
             }
             "release" => self.api_release(body),
             "stop" => {
+                if body.get("job_id").is_some() {
+                    return fail(
+                        "invalid_request",
+                        "Anneal Stop targets furnace A. Omit job_id.",
+                    );
+                }
                 self.fresh_request(body)?;
                 if !self.connected() {
                     return fail("invalid_request", "Not connected");
@@ -661,7 +670,7 @@ impl App {
                 "stop_on_disconnect_default": true,
                 "heartbeat_seconds": HEARTBEAT_S,
                 "lease_timeout_seconds": LEASE_TIMEOUT.as_secs_f64(),
-                "run_requires": ["equipment_checked=true", "program stopped (controller Reset)", "auto-stop on"],
+                "run_requires": ["equipment_checked=true", "program stopped (controller Reset)", "auto-stop on", "selected program verified in editor"],
                 "sp_jump_check": format!("run is refused when the editor's program would jump the SP more than {SP_JUMP_WARN} above the PV, unless allow_sp_jump=true"),
                 "auto_reset": self.prefs.auto_reset,
                 "auto_reset_changeable": false,
@@ -708,10 +717,13 @@ impl App {
             "sp": s.and_then(|s| s.sp),
             "mv": s.and_then(|s| s.mv),
             "program": s.and_then(|s| s.program),
-            "segment": s.and_then(|s| s.segment),
+            "segment": s.and_then(Snapshot::panel_step),
+            "model":info.model,
+            "stored_programs":self.stored,
             "segment_remaining_s": s.and_then(|s| s.segment_remaining_s),
             "program_elapsed_s": s.and_then(|s| s.program_elapsed_s),
             "alarms_on": s.map(|s| s.alarms_text()),
+            "es100_diagnostics": s.filter(|s|s.es100).map(|s|s.diagnostics),
             "input_error": s.map(|s| s.input_error()),
             "alarms": self.alarms.map(|a| a.iter().map(|a| json!({
                 "type": a.kind_label(),
@@ -788,7 +800,6 @@ impl App {
             seen: Instant::now(),
             stop_on_disconnect,
         });
-        api.reset_pending = false;
         self.note(Level::Info, "API client took control of the GUI");
         Ok(json!({
             "lease": lease,
@@ -800,7 +811,7 @@ impl App {
 
     fn api_release(&mut self, body: &Value) -> Outcome {
         self.check_lease(body)?;
-        let operating = self.state().is_operating();
+        let operating = self.state().is_controlling();
         let owner = self
             .api
             .as_mut()
@@ -937,15 +948,11 @@ impl App {
                         .as_bool()
                         .ok_or(("invalid_request", "simulation must be boolean".to_string()))?,
                 };
-                let source = if simulation {
-                    Source::Simulation {
-                        speed: self.prefs.sim_speed,
-                    }
-                } else {
-                    Source::Usb {
-                        port: Some(self.prefs.port.clone()).filter(|p| !p.is_empty()),
-                    }
-                };
+                let simulation = simulation || self.force_simulation;
+                if let Some(reason) = self.connection_problem(simulation) {
+                    return fail("invalid_request", reason);
+                }
+                let source = self.connection_source(simulation);
                 self.link = Link::Connecting;
                 self.tagged(
                     "connect",
@@ -957,7 +964,7 @@ impl App {
                 )
             }
             "disconnect" => {
-                if self.state().is_operating() {
+                if self.state().is_controlling() {
                     return fail("safety", "Stop the program before disconnecting");
                 }
                 self.tagged("disconnect", Request::Disconnect, json!({}))
@@ -983,6 +990,7 @@ impl App {
                 self.tagged(
                     "write",
                     Request::WriteProgram {
+                        create: false,
                         number: n,
                         recipe: self.recipe.clone(),
                         limits: self.limits(),
@@ -1103,8 +1111,16 @@ impl App {
         let editor_is_selected = matches!(self.origin, Origin::Loaded(n) | Origin::Written(n)
             if Some(n as i32) == selected)
             && !self.dirty;
-        if editor_is_selected
-            && let Some(jump) = self.jump_note(&info)
+        if !editor_is_selected {
+            return fail("safety", "Load or verify the selected program before Run");
+        }
+        let Some(number) = selected.and_then(|v| u8::try_from(v).ok()) else {
+            return fail("safety", "No selected program");
+        };
+        if let Some(reason) = self.run_block(number) {
+            return fail("safety", reason);
+        }
+        if let Some(jump) = self.jump_note(&info)
             && body["allow_sp_jump"].as_bool() != Some(true)
         {
             return fail(
@@ -1112,17 +1128,22 @@ impl App {
                 format!("{jump} Pass allow_sp_jump=true to run anyway."),
             );
         }
-        let expected_s = editor_is_selected.then(|| self.recipe.total_seconds());
+        let expected_s = Some(self.recipe.total_seconds());
         self.trip = None;
         self.last_run = None;
         let program_id = uuid::Uuid::new_v4().to_string();
         let run_id = self.tagged(
             "run",
-            Request::Run(RunCommand::Run),
+            Request::RunReviewed {
+                number,
+                recipe:self.recipe.clone(),
+                limit:self.prefs.max_sp,
+                require_log:self.logging.is_some()
+            },
             json!({"program": selected, "logging": self.logging.as_ref().map(|p| p.display().to_string())}),
         );
         let api = self.api.as_mut().expect("api");
-        api.reset_pending = false;
+        api.reset_requested = None;
         api.job(&run_id).expect("job").linked = Some(program_id.clone());
         api.push_job(Job {
             id: program_id,

@@ -18,7 +18,7 @@ use time::{OffsetDateTime, UtcOffset};
 #[command(
     name = "kohdalab-anneal-cli",
     version,
-    about = "MILA-5000 / E5AR-T command line"
+    about = "MILA-5000 control and MILA-3000 serial diagnostics"
 )]
 struct Cli {
     /// Use the built-in simulator instead of the USB bridge.

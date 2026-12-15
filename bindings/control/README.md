@@ -1,27 +1,23 @@
 # KohdaLab Control Protocol Python client
 
 This separate standard-library package discovers and controls the common `control.*`
-GUI API of IV, TRKR, Camera, Shutter and PLE. It never opens an instrument connection.
+GUI API of IV, TRKR, Camera, Shutter, PLE, SLM and Anneal. It never opens an instrument connection.
 Install the same package from any updated app's source or portable common SDK folder:
 
 ```sh
 python -m pip install ./bindings/control
 ```
 
+This build adds Anneal discovery to the shared 1.0.4 client. Start
+`kohdalab-anneal --simulate --gui-api` first. The API addresses furnace A.
+Anneal uses app-wide `stop_and_wait()` without a job ID. Do not pass a job
+ID to stop on Anneal. A stop requests Reset and cannot confirm cooldown.
+
 ```python
-from kohdalab_control import ControlClient, discover
-
-for endpoint in discover():
-    print(endpoint.application, endpoint.instance_id)  # token is not printed
-
-with ControlClient("kohdalab-iv") as app:
-    print(app.describe())
-    print(app.status())
-    # Only invoke operations advertised by this app's describe()['methods'].
-    job = app.invoke("connect")
-    app.wait(job["job_id"])
-    job = app.invoke("start")
-    finished = app.wait(job["job_id"])
+from kohdalab_control import ControlClient
+app = ControlClient("kohdalab-anneal")
+print(app.describe())
+print(app.status())
 ```
 
 The GUI must be started with its documented local API opt-in/launch mode and a
@@ -38,6 +34,17 @@ by the shared API. A stop ACK is not proof of cleanup: use `stop_and_wait()` onl
 where stop is advertised. `release()` waits for the application to confirm release;
 a failure is reported, not silently treated as success. Complete or explicitly
 stop active work before closing when that application's policy requires it.
+
+In IV, `stop_and_wait(job_id)` verifies the sweep outputs recorded in that
+job's terminal receipt. The argument-free form also checks the gate and
+independent DC sources. A held output can keep that confirmation pending
+after the sweep stops. Use the explicit Output OFF operation when you intend
+to turn off all sources.
+
+IVの `stop_and_wait(job_id)` は、そのジョブの終了時に記録された掃引出力の
+OFFを確認します。引数なしの呼び出しはゲートと独立DC出力も確認するため、
+掃引停止後に保持中の出力があると確認待ちになります。全出力を止める場合は
+Output OFFを明示的に実行してください。
 
 Mutations use caller UUIDs and are never automatically retried on a transport
 failure. `ControlError.request_id` and `outcome_unknown` preserve ambiguity for

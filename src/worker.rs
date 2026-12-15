@@ -20,6 +20,10 @@ use crate::transport::Link;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Source {
+    Es100 {
+        port: String,
+        simulation: Option<f64>,
+    },
     /// Rear USB bridge; `port` picks one when several are connected.
     Usb {
         port: Option<String>,
@@ -41,6 +45,7 @@ pub enum Request {
     StopLog,
     ReadProgram(u8),
     WriteProgram {
+        create: bool,
         number: u8,
         recipe: Recipe,
         limits: SafetyLimits,
@@ -55,6 +60,12 @@ pub enum Request {
         sp_limit: f64,
     },
     Run(RunCommand),
+    RunReviewed {
+        number: u8,
+        recipe: Recipe,
+        limit: f64,
+        require_log: bool,
+    },
     /// Handle the inner request, then emit `Event::Done` with this tag and
     /// the first error reported while handling it (GUI control API jobs).
     Tagged(u64, Box<Request>),
@@ -70,7 +81,13 @@ pub enum Level {
 
 #[derive(Debug, Clone)]
 pub enum Event {
+    Directory {
+        programs: Vec<(u8, u8)>,
+        selected: u8,
+    },
+    VerificationLost,
     Connected {
+        usb_port: Option<String>,
         label: String,
         info: ControllerInfo,
         simulated: bool,
@@ -144,6 +161,7 @@ impl WorkerHandle {
 
 impl Drop for WorkerHandle {
     fn drop(&mut self) {
+        self.abort_read.store(true, Ordering::SeqCst);
         let _ = self.tx.send(Request::Shutdown);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -169,10 +187,29 @@ pub fn spawn(offset: UtcOffset, notify: impl Fn() + Send + Sync + 'static) -> Wo
     }
 }
 
+enum Device {
+    E5(Client),
+    Es(crate::es100_control::Controller),
+}
+impl Device {
+    fn select(&mut self, info: &ControllerInfo, n: u8) -> Result<(), String> {
+        match self {
+            Self::E5(c) => e5ar::select_program(c, info, n).map_err(|e| e.to_string()),
+            Self::Es(c) => c.select(n),
+        }
+    }
+    fn command(&mut self, cmd: RunCommand) -> Result<(), String> {
+        match self {
+            Self::E5(c) => e5ar::run_command(c, cmd).map_err(|e| e.to_string()),
+            Self::Es(c) => c.command(cmd),
+        }
+    }
+}
+
 struct Connection {
     source: Source,
     node: u8,
-    client: Client,
+    client: Device,
     info: ControllerInfo,
     alarms: Option<[Alarm; 4]>,
     /// Simulated seconds per real second (1 for hardware), so plots use program time.
@@ -315,14 +352,15 @@ impl Worker {
             Request::StopLog => self.stop_log(None),
             Request::ReadProgram(n) => self.read_program(n),
             Request::WriteProgram {
+                create,
                 number,
                 recipe,
                 limits,
                 select_after,
             } => {
-                if self.write_program(number, &recipe, &limits) && select_after {
+                if self.write_program(number, &recipe, &limits, create) && select_after {
                     self.with_conn("Selecting program", |c, info| {
-                        e5ar::select_program(c, info, number)
+                        c.select(info, number)
                             .map(|_| format!("Program {number} selected for Run"))
                     });
                 }
@@ -335,15 +373,46 @@ impl Worker {
                 self.sp_limit = sp_limit;
             }
             Request::SelectProgram(n) => self.with_conn("Selecting program", |c, info| {
-                e5ar::select_program(c, info, n).map(|_| format!("Program {n} selected"))
+                c.select(info, n).map(|_| format!("Program {n} selected"))
             }),
+            Request::RunReviewed {
+                number,
+                recipe,
+                limit,
+                require_log,
+            } => {
+                if require_log && self.logger.is_none() {
+                    self.error("Run canceled because CSV logging did not start");
+                    return;
+                }
+                let limit = limit.min(self.sp_limit);
+                let abort = self.abort_read.clone();
+                let mut verified = false;
+                self.with_conn("Verifying program before Run", |c, info| {
+                    if abort.load(Ordering::SeqCst) {
+                        return Err("Canceled by Stop".into());
+                    }
+                    match c {
+                        Device::Es(es) => es.start_verified(number, &recipe, limit)?,
+                        Device::E5(client) => {
+                            start_e5_reviewed(client, info, number, &recipe, limit, &abort)?
+                        }
+                    }
+                    verified = true;
+                    Ok(format!("Program {number} running"))
+                });
+                if !verified {
+                    self.emit(Event::VerificationLost);
+                }
+                self.poll();
+            }
             Request::Run(cmd) => {
                 if cmd == RunCommand::Reset {
                     // This Reset is being handled; later reads run normally.
                     self.abort_read.store(false, Ordering::Relaxed);
                 }
                 self.with_conn(cmd.label(), |c, _| {
-                    e5ar::run_command(c, cmd).map(|_| format!("{} sent", cmd.label()))
+                    c.command(cmd).map(|_| format!("{} sent", cmd.label()))
                 })
             }
             Request::Tagged(tag, inner) => {
@@ -356,14 +425,45 @@ impl Worker {
         }
     }
 
-    fn open(source: Source, node: u8) -> Result<Connection, String> {
-        let link: Box<dyn Link> = match &source {
-            Source::Simulation { speed } => Box::new(SimLink::new(*speed)),
-            Source::Usb { port } => open_usb(port.as_deref())?,
-        };
-        let time_scale = match source {
-            Source::Simulation { speed } => speed,
-            Source::Usb { .. } => 1.0,
+    fn open(&self, mut source: Source, node: u8) -> Result<Connection, String> {
+        // Resolve once. A reconnect must never fall back to a different powered bridge.
+        if let Source::Usb { port: None } = source {
+            let ports = if cfg!(windows) {
+                crate::transport::omron_com_ports()
+            } else {
+                Vec::new()
+            };
+            let bridges = crate::transport::list_bridges().map_err(|e| e.to_string())?;
+            let mut candidates = ports;
+            candidates.extend(
+                bridges
+                    .into_iter()
+                    .filter(|b| b.driver_usable())
+                    .map(|b| b.port),
+            );
+            source = Source::Usb {
+                port: Some(only_port(&candidates)?.to_owned()),
+            };
+        }
+        let (link, time_scale): (Box<dyn Link>, f64) = match &source {
+            Source::Es100 { port, simulation } => {
+                let es = crate::es100_control::Controller::open(
+                    port,
+                    *simulation,
+                    self.abort_read.clone(),
+                )?;
+                let time_scale = simulation.unwrap_or(1.);
+                return Ok(Connection {
+                    source,
+                    node,
+                    client: Device::Es(es),
+                    info: crate::es100_control::info(),
+                    alarms: None,
+                    time_scale,
+                });
+            }
+            Source::Simulation { speed } => (Box::new(SimLink::new(*speed)), *speed),
+            Source::Usb { port } => (open_usb(port.as_deref())?, 1.),
         };
         let mut client = Client::new(link, node);
         let info = e5ar::read_info(&mut client).map_err(|e| e.to_string())?;
@@ -371,7 +471,7 @@ impl Worker {
         Ok(Connection {
             source,
             node,
-            client,
+            client: Device::E5(client),
             info,
             alarms,
             time_scale,
@@ -381,7 +481,7 @@ impl Worker {
     fn connect(&mut self, source: Source, node: u8) {
         self.disconnect(None);
         self.emit(Event::Busy(Some("Connecting".into())));
-        let result = Self::open(source, node);
+        let result = self.open(source, node);
         self.emit(Event::Busy(None));
         match result {
             Ok(conn) => self.connected(conn, false),
@@ -393,22 +493,47 @@ impl Worker {
     }
 
     fn connected(&mut self, conn: Connection, reconnected: bool) {
-        let label = conn.client.describe();
-        let simulated = conn.client.is_simulated();
-        self.info(format!(
-            "{}: {} v{}.{:02}, {} segments × {} programs, {}",
-            if reconnected {
-                "Reconnected"
-            } else {
-                "Connected"
-            },
-            conn.info.model.trim(),
-            conn.info.version >> 8,
-            conn.info.version & 0xFF,
-            conn.info.segments_per_program,
-            conn.info.program_count,
-            conn.info.time_unit.label()
-        ));
+        let (label, simulated) = match &conn.client {
+            Device::E5(c) => (c.describe(), c.is_simulated()),
+            Device::Es(c) => {
+                self.emit(Event::Directory {
+                    programs: c.programs.clone(),
+                    selected: c.selected,
+                });
+                let Source::Es100 { port, simulation } = &conn.source else {
+                    unreachable!()
+                };
+                (
+                    if simulation.is_some() {
+                        "MILA-3000 simulation".into()
+                    } else {
+                        format!("ES100 · {port} · 9600 8E2 · unit 00")
+                    },
+                    simulation.is_some(),
+                )
+            }
+        };
+        if let Device::Es(c) = &conn.client {
+            self.info(format!(
+                "{label} · {} stored programs · mm:ss",
+                c.programs.len()
+            ));
+        } else {
+            self.info(format!(
+                "{}: {} v{}.{:02}, {} segments × {} programs, {}",
+                if reconnected {
+                    "Reconnected"
+                } else {
+                    "Connected"
+                },
+                conn.info.model.trim(),
+                conn.info.version >> 8,
+                conn.info.version & 0xFF,
+                conn.info.segments_per_program,
+                conn.info.program_count,
+                conn.info.time_unit.label()
+            ));
+        }
         if !reconnected {
             match &conn.alarms {
                 Some(alarms) => {
@@ -428,6 +553,9 @@ impl Worker {
                         ));
                     }
                 }
+                None if matches!(conn.client, Device::Es(_)) => {
+                    self.info("ES100 alarms are display only. Check protection on the panel.")
+                }
                 None => self.emit(Event::Message(
                     Level::Warn,
                     "Could not read the alarm settings; over-temperature alarms are not watched"
@@ -441,6 +569,10 @@ impl Worker {
         self.peak = PeakGuard::default();
         self.runaway.reset();
         self.emit(Event::Connected {
+            usb_port: match &conn.source {
+                Source::Usb { port } => port.clone(),
+                _ => None,
+            },
             label,
             info: conn.info.clone(),
             simulated,
@@ -478,7 +610,7 @@ impl Worker {
         r.attempts += 1;
         r.next = Instant::now() + RECONNECT_EVERY;
         let (source, node, attempts) = (r.source.clone(), r.node, r.attempts);
-        match Self::open(source, node) {
+        match self.open(source, node) {
             Ok(conn) => {
                 self.reconnect = None;
                 self.emit(Event::Reconnecting(None));
@@ -518,11 +650,25 @@ impl Worker {
         };
         let t = elapsed * conn.time_scale;
         let alarms = conn.alarms;
-        let result = monitor::poll(&mut conn.client, &conn.info, t, timestamp);
+        let result = match &mut conn.client {
+            Device::E5(c) => monitor::poll(c, &conn.info, t, timestamp).map_err(|e| e.to_string()),
+            Device::Es(c) => c.poll(t, timestamp),
+        };
         self.flush_trace();
         match result {
-            Ok(snapshot) => {
+            Ok(mut snapshot) => {
                 self.failures = 0;
+                if snapshot.es100 {
+                    // Never delay a temperature trip for the optional diagnostic reads.
+                    self.watch(&snapshot, alarms);
+                    if let Some(Connection {
+                        client: Device::Es(controller),
+                        ..
+                    }) = self.conn.as_mut()
+                    {
+                        snapshot.diagnostics = controller.diagnostics();
+                    }
+                }
                 if let Some(logger) = self.logger.as_mut()
                     && let Err(e) = logger.append(&snapshot)
                 {
@@ -530,7 +676,9 @@ impl Worker {
                     self.stop_log(Some(msg));
                 }
                 self.emit(Event::Sample(snapshot.clone()));
-                self.watch(&snapshot, alarms);
+                if !snapshot.es100 {
+                    self.watch(&snapshot, alarms);
+                }
             }
             Err(e) => {
                 self.failures += 1;
@@ -575,7 +723,7 @@ impl Worker {
         let Some(conn) = self.conn.as_mut() else {
             return;
         };
-        match e5ar::run_command(&mut conn.client, RunCommand::Reset) {
+        match conn.client.command(RunCommand::Reset) {
             Ok(()) => self.emit(Event::Tripped(reason)),
             // Tried again on the next sample while the condition holds.
             Err(e) => self.error(format!(
@@ -587,15 +735,20 @@ impl Worker {
     fn flush_trace(&mut self) {
         // Traces are kept only for diagnostics; nothing is emitted per poll.
         if let Some(conn) = self.conn.as_mut()
-            && conn.client.trace.len() > 200
+            && let Device::E5(c) = &mut conn.client
+            && c.trace.len() > 200
         {
-            conn.client.trace.clear();
+            c.trace.clear();
         }
     }
 
     fn start_log(&mut self, path: PathBuf) {
         self.stop_log(None);
-        match CsvLogger::create(&path) {
+        let es100 = self
+            .conn
+            .as_ref()
+            .is_some_and(|c| matches!(c.client, Device::Es(_)));
+        match CsvLogger::create_for(&path, es100) {
             Ok(logger) => {
                 // The logger may have chosen a numbered name to avoid a clash.
                 let actual = logger.path().to_path_buf();
@@ -618,7 +771,7 @@ impl Worker {
     fn with_conn(
         &mut self,
         busy: &str,
-        f: impl FnOnce(&mut Client, &ControllerInfo) -> crate::client::Result<String>,
+        f: impl FnOnce(&mut Device, &ControllerInfo) -> Result<String, String>,
     ) {
         let Some(conn) = self.conn.as_mut() else {
             self.error(format!("{busy}: not connected"));
@@ -658,17 +811,20 @@ impl Worker {
             .events
             .send(Event::Busy(Some(format!("Loading program {number}"))));
         (self.notify)();
-        let result = e5ar::read_program_cancellable(
-            &mut conn.client,
-            &conn.info,
-            number,
-            &mut progress,
-            &self.abort_read,
-        );
+        let result = match &mut conn.client {
+            Device::Es(c) => c.read(number, &mut progress, &self.abort_read),
+            Device::E5(client) => e5ar::read_program_cancellable(
+                client,
+                &conn.info,
+                number,
+                &mut progress,
+                &self.abort_read,
+            )
+            .map_err(|e| e.to_string()),
+        };
         self.emit(Event::Busy(None));
         match result {
             Err(e) if e.to_string().contains(e5ar::READ_ABORTED) => {
-                self.abort_read.store(false, Ordering::Relaxed);
                 self.emit(Event::Message(
                     Level::Warn,
                     format!("Load of program {number} stopped so Reset could be sent first"),
@@ -687,7 +843,13 @@ impl Worker {
     }
 
     /// Returns true when the program was written and verified.
-    fn write_program(&mut self, number: u8, recipe: &Recipe, limits: &SafetyLimits) -> bool {
+    fn write_program(
+        &mut self,
+        number: u8,
+        recipe: &Recipe,
+        limits: &SafetyLimits,
+        create: bool,
+    ) -> bool {
         let mut progress = self.progress_sender();
         let Some(conn) = self.conn.as_mut() else {
             self.error("Write: not connected");
@@ -697,14 +859,22 @@ impl Worker {
             .events
             .send(Event::Busy(Some(format!("Writing program {number}"))));
         (self.notify)();
-        let result = e5ar::write_program(
-            &mut conn.client,
-            &conn.info,
-            number,
-            recipe,
-            limits,
-            &mut progress,
-        );
+        let es = matches!(conn.client, Device::Es(_));
+        let result = match &mut conn.client {
+            Device::Es(c) => c.write(
+                number,
+                recipe,
+                create,
+                limits,
+                &mut progress,
+                &self.abort_read,
+            ),
+            Device::E5(_) if create => Err("ES100 required".into()),
+            Device::E5(client) => {
+                e5ar::write_program(client, &conn.info, number, recipe, limits, &mut progress)
+                    .map_err(|e| e.to_string())
+            }
+        };
         self.emit(Event::Busy(None));
         match result {
             Ok(readback) => {
@@ -719,11 +889,69 @@ impl Worker {
                 true
             }
             Err(e) => {
+                if es {
+                    self.emit(Event::VerificationLost);
+                }
                 self.error(format!("Write program {number} failed: {e}"));
                 false
             }
         }
     }
+}
+
+fn only_port(ports: &[String]) -> Result<&str, String> {
+    match ports {
+        [p] => Ok(p),
+        [] => Err("No usable MILA-5000 bridge. Check power, cable and driver.".into()),
+        _ => Err("Multiple bridges found. Choose a USB port in Device.".into()),
+    }
+}
+
+fn start_e5_reviewed(
+    client: &mut Client,
+    info: &ControllerInfo,
+    number: u8,
+    expected: &Recipe,
+    limit: f64,
+    abort: &AtomicBool,
+) -> Result<(), String> {
+    let check = |c: &mut Client| -> Result<(), String> {
+        let s = monitor::poll(c, info, 0., String::new()).map_err(|e| e.to_string())?;
+        if s.run_state != e5ar::RunState::Reset
+            || s.program != Some(number.into())
+            || s.input_error()
+            || s.pv.is_none()
+            || s.mv != Some(0.)
+        {
+            return Err("Check Reset, selected program, PV and heater output".into());
+        }
+        Ok(())
+    };
+    check(client)?;
+    let mut actual = e5ar::read_program_cancellable(client, info, number, &mut |_, _, _| {}, abort)
+        .map_err(|e| e.to_string())?;
+    actual.name.clone_from(&expected.name);
+    actual.note.clone_from(&expected.note);
+    if actual != *expected {
+        return Err("Program changed on the controller. Reload and review.".into());
+    }
+    if let Some(issue) = actual
+        .validate(
+            info,
+            &SafetyLimits {
+                max_sp: limit,
+                ..Default::default()
+            },
+        )
+        .first()
+    {
+        return Err(issue.to_string());
+    }
+    check(client)?;
+    if abort.load(Ordering::SeqCst) {
+        return Err("Canceled by Stop".into());
+    }
+    e5ar::run_command(client, RunCommand::Run).map_err(|e| e.to_string())
 }
 
 fn open_usb(port: Option<&str>) -> Result<Box<dyn Link>, String> {
@@ -745,6 +973,153 @@ mod tests {
             }
         }
         false
+    }
+
+    #[test]
+    fn resolve_one_bridge_or_refuse_ambiguity() {
+        assert!(only_port(&[]).is_err());
+        assert_eq!(only_port(&["1-2".into()]).unwrap(), "1-2");
+        assert!(only_port(&["1-2".into(), "1-3".into()]).is_err());
+    }
+    #[test]
+    fn missing_requested_csv_prevents_a_start() {
+        let h = spawn(UtcOffset::UTC, || {});
+        h.send(Request::Connect {
+            source: Source::Simulation { speed: 1. },
+            node: 1,
+        });
+        assert!(wait_for(&h, |e| matches!(e, Event::Connected { .. })));
+        h.send(Request::RunReviewed {
+            number: 1,
+            recipe: Recipe::default(),
+            limit: 500.,
+            require_log: true,
+        });
+        assert!(wait_for(
+            &h,
+            |e| matches!(e,Event::Message(Level::Error,m) if m.contains("CSV logging"))
+        ));
+        assert!(wait_for(
+            &h,
+            |e| matches!(e,Event::Sample(s) if s.run_state==e5ar::RunState::Reset)
+        ));
+    }
+    #[test]
+    fn reviewed_e5_rejects_mismatch_and_stop_before_run() {
+        let mut c = Client::new(Box::new(SimLink::new(1.)), 1);
+        let info = e5ar::read_info(&mut c).unwrap();
+        let mut r = e5ar::read_program(&mut c, &info, 1, &mut |_, _, _| {}).unwrap();
+        let abort = AtomicBool::new(false);
+        assert!(start_e5_reviewed(&mut c, &info, 2, &r, 500., &abort).is_err());
+        r.segments[0].time_s += 1.;
+        assert!(start_e5_reviewed(&mut c, &info, 1, &r, 500., &abort).is_err());
+        r.segments[0].time_s -= 1.;
+        assert!(start_e5_reviewed(&mut c, &info, 1, &r, 500., &AtomicBool::new(true)).is_err());
+        assert_eq!(
+            monitor::poll(&mut c, &info, 0., String::new())
+                .unwrap()
+                .run_state,
+            e5ar::RunState::Reset
+        );
+        start_e5_reviewed(&mut c, &info, 1, &r, 500., &abort).unwrap();
+        assert_eq!(
+            monitor::poll(&mut c, &info, 0., String::new())
+                .unwrap()
+                .run_state,
+            e5ar::RunState::Running
+        );
+    }
+    #[test]
+    fn es100_worker_records_panel_steps_and_trips() {
+        let h = spawn(UtcOffset::UTC, || {});
+        h.send(Request::SetInterval(Duration::from_millis(150)));
+        h.send(Request::Connect {
+            source: Source::Es100 {
+                port: String::new(),
+                simulation: Some(60.),
+            },
+            node: 0,
+        });
+        assert!(wait_for(&h, |e| matches!(
+            e,
+            Event::Connected {
+                simulated: true,
+                ..
+            }
+        )));
+        h.send(Request::ReadProgram(24));
+        let loaded = std::cell::RefCell::new(None);
+        assert!(wait_for(&h, |e| {
+            if let Event::ProgramRead { number: 24, recipe } = e {
+                loaded.replace(Some(recipe.clone()));
+                true
+            } else {
+                false
+            }
+        }));
+        let mut recipe = loaded.into_inner().unwrap();
+        recipe.segments[3].time_s = 60.;
+        h.send(Request::WriteProgram {
+            create: false,
+            number: 24,
+            recipe: recipe.clone(),
+            limits: SafetyLimits::default(),
+            select_after: false,
+        });
+        assert!(wait_for(&h, |e| matches!(
+            e,
+            Event::ProgramWritten { number: 24, .. }
+        )));
+        let path = std::env::temp_dir().join(format!(
+            "anneal-es100-{}.csv",
+            time::OffsetDateTime::now_utc().unix_timestamp_nanos()
+        ));
+        h.send(Request::StartLog(path.clone()));
+        h.send(Request::RunReviewed {
+            number: 24,
+            recipe,
+            limit: 500.,
+            require_log: true,
+        });
+        assert!(wait_for(
+            &h,
+            |e| matches!(e,Event::Sample(s) if s.es100 && s.run_state==e5ar::RunState::Running)
+        ));
+        h.send(Request::SetGuard {
+            auto_reset: true,
+            sp_limit: 30.,
+        });
+        assert!(wait_for(
+            &h,
+            |e| matches!(e,Event::Tripped(r) if r.contains("SP limit"))
+        ));
+        assert!(wait_for(
+            &h,
+            |e| matches!(e,Event::Sample(s) if s.run_state==e5ar::RunState::Reset)
+        ));
+        h.send(Request::StopLog);
+        assert!(wait_for(&h, |e| matches!(
+            e,
+            Event::LogStopped { error: None, .. }
+        )));
+        let data = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            data.lines()
+                .any(|line| line.contains(",24,0,") && line.contains("MILA-3000 simulation"))
+        );
+        let mut lines = data.lines();
+        let names: Vec<_> = lines.next().unwrap().split(',').collect();
+        assert_eq!(names[39], "error_group_14");
+        for row in lines {
+            let values: Vec<_> = row.split(',').collect();
+            assert_eq!(values.len(), names.len());
+            assert_eq!(
+                &values[10..17],
+                ["on_off_count", "0", "0", "0", "1", "1", "1"]
+            );
+            assert_eq!(values[39], "0x08");
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     /// With auto-Reset on, PV beyond the SP limit + margin stops a run.

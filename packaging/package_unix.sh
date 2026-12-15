@@ -8,7 +8,7 @@ mkdir -p "$out"
 out=$(cd "$out" && pwd)
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-docs=(LICENSE README.md SAFETY.md CHANGELOG.md THIRD_PARTY_NOTICES.md third-party-licenses bindings examples 99-kohdalab-anneal.rules)
+docs=(docs assets LICENSE README.md SAFETY.md CHANGELOG.md THIRD_PARTY_NOTICES.md third-party-licenses bindings examples 99-kohdalab-anneal.rules)
 case "$(uname -s):$(uname -m)" in
   Darwin:arm64)
     name="kohdalab-anneal-$version-macos-arm64"
@@ -75,9 +75,9 @@ Section: science
 Priority: optional
 Depends: libc6 (>= 2.35), libgcc-s1, libgl1, libx11-6, libxkbcommon0, libxkbcommon-x11-0, libegl1, libgl1-mesa-dri, libwayland-client0
 Recommends: xdg-desktop-portal
-Description: KohdaLab Anneal controller for the ULVAC-RIKO MILA-5000 lamp furnace
- Desktop controller and temperature logger for the MILA-5000 (OMRON E5AR-T)
- over the rear USB port, with a built-in simulator. Installs a udev rule so
+Description: KohdaLab Anneal controller for MILA-5000 and MILA-3000 furnaces
+ Desktop controller and temperature logger with built-in simulation.
+ Installs a udev rule for the MILA-5000 rear USB port so
  the logged-in user can open the furnace bridge without sudo.
 CONTROL
     cat >"$pkg/DEBIAN/postinst" <<'POSTINST'
@@ -93,7 +93,7 @@ POSTINST
 [Desktop Entry]
 Type=Application
 Name=KohdaLab Anneal
-Comment=MILA-5000 lamp furnace control and logging
+Comment=MILA-5000 and MILA-3000 lamp furnace control and logging
 Exec=kohdalab-anneal
 Icon=kohdalab-anneal
 Terminal=false

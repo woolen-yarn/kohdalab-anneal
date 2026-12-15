@@ -2,7 +2,7 @@
 
 GUI: start `--simulate --gui-api` with a temporary home, then through the Python
 SDK connect to the simulator, load a recipe, write it to program 13 (written,
-read back and compared), disconnect and release. No Run is sent.
+read back and compared), start and stop the simulator, disconnect and release.
 CLI: `--sim info` must report the simulated controller, and `usb` must list
 bridges without opening any. `--headless` (Windows runners have no OpenGL 2
 context) runs only the CLI checks, plus a simulated write, read-back and load.
@@ -47,9 +47,23 @@ def drive(endpoint) -> None:
                 raise RuntimeError("no simulated temperature reading")
             time.sleep(0.2)
         print("connected, PV", status["native"]["pv"])
+        if status["native"]["simulated"] is not True:
+            raise RuntimeError("Expected a simulator")
         app.invoke("set_recipe", recipe=RECIPE)
-        app.wait(app.invoke("write", program=13, select=False)["job_id"], timeout=60)
+        app.wait(app.invoke("write", program=13, select=True)["job_id"], timeout=60)
         print("program 13 written and verified")
+        run = app.invoke("run", equipment_checked=True)
+        deadline = time.monotonic() + 15
+        while app.status()["native"]["run_state"] != "Run":
+            if time.monotonic() > deadline:
+                raise RuntimeError("Simulator did not start")
+            time.sleep(0.1)
+        stopped = app.stop_and_wait(timeout=20)
+        receipt = app.result(run["linked_job_id"])
+        if (stopped["cleanup"] != "verified" or stopped["native"]["run_state"] != "Reset"
+                or stopped["native"]["mv"] != 0 or receipt["status"] != "stopped"):
+            raise RuntimeError("Simulator stop was not verified")
+        print("simulated Run and Stop verified")
         app.wait(app.invoke("disconnect")["job_id"], timeout=30)
 
 

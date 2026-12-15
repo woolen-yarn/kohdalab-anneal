@@ -21,8 +21,9 @@ pub enum Query {
     Program,
 }
 
-/// Echo test payload (even length, as the guide requires).
-pub const ECHO_DATA: &str = "KOHDALAB";
+/// The MILA-3000 front port accepted this hex payload but rejected
+/// "KOHDALAB" with end code 14. H072 also requires an even length.
+pub const ECHO_DATA: &str = "1234ABCD";
 
 impl Query {
     pub fn command(self) -> String {
@@ -223,6 +224,16 @@ mod tests {
         assert_eq!(r.command, "0101");
         assert_eq!(r.response_code, "0000");
         assert_eq!(numeric(&r.data), Some(32.457));
+    }
+
+    #[test]
+    fn mila_3000_front_port_echo() {
+        assert_eq!(frame(0, Query::Echo), b"@00FB008011234ABCD7D*\r");
+        let reply = parse(b"@00FB00080100001234ABCD4D*\r").unwrap();
+        assert_eq!(reply.end_code, "00");
+        assert_eq!(reply.command, "0801");
+        assert_eq!(reply.response_code, "0000");
+        assert_eq!(reply.data, ECHO_DATA);
     }
 
     #[test]

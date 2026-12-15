@@ -1,10 +1,11 @@
 [package]
 name = "kohdalab-anneal"
-version = "0.2.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.92"
-description = "KohdaLab desktop controller for the ULVAC-RIKO MILA-5000 lamp annealing furnace (OMRON E5AR-T)"
+description = "KohdaLab desktop controller for ULVAC-RIKO MILA-5000 and MILA-3000 lamp annealing furnaces"
 license = "MIT"
+repository = "https://github.com/woolen-yarn/kohdalab-anneal"
 readme = "README.md"
 keywords = ["furnace", "annealing", "e5ar", "compoway", "instrument-control"]
 categories = ["science", "hardware-support"]

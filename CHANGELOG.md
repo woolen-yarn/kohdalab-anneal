@@ -1,13 +1,21 @@
 # Changelog
 
-## Unreleased
+## 1.0.0 — 2026-12-15
+
+- Show the live PV and SP before Run, with a separate program preview. Group connection controls skip unused stations. / 運転前の温度推移と設定グラフを切り替えられます。一括接続では未使用の炉を除外します。
+- Initialize missing settings on first normal launch. Keep simulation preferences separate. Update the Python client and require a fresh Reset reading with zero output to verify an API stop. / 初回の設定作成、模擬操作時の設定保護、Pythonクライアントと停止確認を更新しました。
+
+- Add a three-furnace startup profile, saved unused slots and port-specific reconnects. Require a fresh six-item GUI checklist and program verification for each start. Cancel the start if requested logging fails.
+
+- Show MILA-3000 wait, heater burnout and ON/OFF count alarms, events and raw error groups in the GUI and log them in CSV. / MILA-3000 の警報・イベント・エラーグループを表示し CSV に記録。
+- Integrated MILA-3000 into the shared GUI, simulator, CSV logger and GUI API. Added verified step edits, Save as, Run, Hold, Resume and Reset. Only reads have been tested on hardware. / MILA-3000 の監視・編集・運転操作を共通 GUI に統合。実機確認は読み取りまで。
 
 - `kohdalab-anneal-cli serial es100 echo|status|monitor|program` and `serial es100-scan`: read-only OMRON ES100 (MILA-3000) queries in the H072 frame format (`@`, unit, `FB0`, command, XOR FCS, `*` CR) — echo test, controller status, SP/PV/MV and program progress, with the replies decoded; the scan tries the echo test at each baud rate, format and unit number. Nothing writes to the controller. / MILA-3000（ES100）の読み取り専用コマンドと通信条件の探索。
 - `kohdalab-anneal-cli serial list | loopback | send | listen`: RS-232C diagnostics for bringing up the MILA-3000 front port through a USB-serial adapter. It sends only the frame you type (`<STX>`, `<ETX>`, `\xHH`, optional XOR block check) at the given baud and format (default 9600 8E2) and records the reply with timestamps; it knows no controller commands. / MILA-3000 の前面ポート接続確認用の RS-232C 診断コマンド（入力したバイト列だけを送り、応答を記録）。
 - Up to three furnaces in one window: a card per furnace with its live value and its own Stop, a selector above the centre panels, log lines tagged with the furnace, one CSV per furnace. Emergency stop acts on the selected furnace. Each furnace's bridge is chosen by USB port (`--port` in the CLI). / 1つの画面で最大3台の炉を扱えます。非常停止は選択中の炉のみ。
 - Furnace labels, collapsible furnace cards and Settings, and a Single / Side by side layout that shows up to three run plots in columns. / 炉のラベル、カードの折りたたみ、プロットを最大3枚並べるレイアウト切り替え。
 - **View: Full | Monitor** (top of the left rail). Monitor hides the centre and shows one column per furnace: live value, plot, SP/MV, run progress (segment, time left, expected end) and Stop. Switching only changes the view; runs, logging and the controllers are untouched. The furnace card shows run progress in both views. / 中央パネルを隠す Monitor 表示。炉ごとに温度・グラフ・レシピ進行・Stop を並べます。切り替えで運転や記録は止まりません。
-- The centre top is a Program card (number, state, name, profile, Save/Revert) and a Run card (state and segment, Run/Hold/Stop, log, Emergency stop) side by side. Every furnace has the same card (family live monitor: PV tags, value, output bar, live plot, a reserved status line with run progress), sized so three fit in the left rail; ▸ opens Device, SP/MV and alarms. Running cards are tinted amber with a RUNNING chip, stopped cards plain, disconnected cards flat with OFFLINE; the selected card has the blue outline. Connect is on each card (Stop once connected); Disconnect is in Device. / 中央上部を Program・Run の2枚に。炉カードは全台同じ形・同じ大きさで、稼働中・停止中・未接続で見た目が変わります。接続は各カードから。
+- Open **Device** for connection settings and **Details** for alarms and output. Each connected furnace keeps its own Stop. / 接続設定と警報表示を分け、炉ごとに停止ボタンを配置しました。
 - Live monitor and run plot follow the IV/TRKR layout: LIVE/STALE/HELD/WAITING, output bar, “updated … s ago”; the Follow checkbox is gone (drag or box-zoom to look around, double-click to fit). / ライブ表示とグラフを IV/TRKR に揃えました。
 
 ## 0.2.0 — 2026-12-11

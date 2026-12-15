@@ -1,10 +1,40 @@
 # Safety
 
+**MILA-3000 experimental controls can start heating.** Only reads have been
+validated on the lab furnace. The front port may reject commands, including
+Reset. Stay at the furnace with access to its physical controls. Verify cooling,
+gas, sample placement, chamber closure, interlocks and over-temperature protection
+before Run. Check the panel for the selected program, time units, PID, wait and
+event settings. Hold can keep heating. If communication fails or the app cannot
+confirm a stop, check the furnace immediately and follow the lab shutdown procedure.
+
+The ES100 automatic stop monitors measured temperature and output. The app
+displays and logs wait, heater burnout and ON/OFF count alarms. These flags
+do not trigger a stop. Event assignments, error group meanings and sensor
+faults need panel verification. Missing data does not indicate an all-clear.
+Automatic stop requires live readings and a working
+command path. Save can temporarily switch Local to Remote. On interruption,
+check setting mode and all steps on the panel. Reconnect and reload before use.
+Backups contain targets and times only. The E5AR-T specifics below apply to MILA-5000.
+
 The MILA-5000 is a 4 kW infrared lamp furnace (AC 200 V). This app can start
 it heating. The controller's own limits and the furnace's hardware interlocks
 remain the primary protection; the app does not replace them.
 
 ## Before Run
+
+The GUI opens a fresh six-item checklist on each **Run N…**. Check the station,
+model, port, program, temperatures and durations against the furnace. Confirm
+the physical conditions below and the panel alarms and HEAT switch. These are
+operator confirmations. The app cannot verify the physical setup. **Start run**
+stays disabled until all items are checked and live readings allow a start.
+A stale reading or loss of readiness clears the checks. A requested CSV log
+must open successfully. The worker checks the selected recipe against the
+controller before heating. Other connected furnaces have separate Stop buttons.
+
+The opt-in GUI API uses the caller's `equipment_checked=true` acknowledgement
+instead of the interactive dialog. The caller must verify the same conditions.
+The API requires the selected program to match the editor. The CLI is separate.
 
 - Cooling water flowing, gas set, sample loaded, chamber closed.
 - Over-temperature protection and interlocks enabled.

@@ -28,6 +28,10 @@ def stage(release_dir: Path, output: Path, target: str) -> None:
     if "linux" in target or "apple" in target:
         shutil.copyfile(ROOT / "packaging" / "99-kohdalab-anneal.rules", output / "99-kohdalab-anneal.rules")
     shutil.copyfile(ROOT / "assets" / "icon.png", output / "icon.png")
+    for relative in ("assets/icon.png", "docs/README.md", "docs/images/kohdalab-anneal.png"):
+        destination = output / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / relative, destination)
     sdk = output / "bindings" / "control"
     sdk.mkdir(parents=True)
     for name in SDK_FILES:

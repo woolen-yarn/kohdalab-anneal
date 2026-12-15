@@ -13,18 +13,18 @@ use egui_plot::{Legend, Line, LineStyle, Plot, PlotPoints, Points};
 use kohdalab_anneal::e5ar::{
     self, Alarm, ControllerInfo, Recipe, RunCommand, RunState, SafetyLimits, Segment, TimeUnit,
 };
-use kohdalab_anneal::logger;
 use kohdalab_anneal::monitor::Snapshot;
 use kohdalab_anneal::recipe_file;
 use kohdalab_anneal::safety::{OVERSHOOT_MARGIN, PEAK_MARGIN};
 use kohdalab_anneal::worker::{self, Event, Level, Request, Source, WorkerHandle};
+use kohdalab_anneal::{es100_control, logger};
 use serde::{Deserialize, Serialize};
 use theme::*;
 use time::{OffsetDateTime, UtcOffset};
 
 const HISTORY_LIMIT: usize = 200_000;
 const PREFS_SETTLE: Duration = Duration::from_millis(400);
-const LEFT_WIDTH: f32 = 312.0;
+const LEFT_WIDTH: f32 = 320.0;
 const RIGHT_WIDTH: f32 = 320.0;
 const TOGGLE_WIDTH: f32 = 34.0;
 /// Below this inner width the Program card stacks Run and Log under the form.
@@ -35,6 +35,10 @@ fn main() -> eframe::Result<()> {
     // Read the local offset before any thread starts (required on Linux).
     let offset = UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC);
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("kohdalab-anneal {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let simulate = args.iter().any(|a| a == "--simulate");
     // --gui-api: serve KohdaLab Control Protocol 1 on loopback (opt-in).
     let gui_api = args.iter().any(|a| a == "--gui-api");
@@ -51,6 +55,11 @@ fn main() -> eframe::Result<()> {
     let capture = flag("--demo-capture")
         .map(|p| (p, false))
         .or_else(|| flag("--usb-capture").map(|p| (p, true)));
+    let mila = args.iter().any(|a| a == "--mila-3000");
+    if mila && matches!(capture, Some((_, true))) {
+        eprintln!("MILA-3000 does not support --usb-capture");
+        std::process::exit(2);
+    }
     // --size WxH sets the initial window size (used for capture checks).
     let size = args
         .iter()
@@ -74,7 +83,26 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
             let demo = matches!(capture, Some((_, false)));
-            let mut app = App::new(cc.egui_ctx.clone(), offset, simulate || demo);
+            let mut app = if demo {
+                App::from_prefs(cc.egui_ctx.clone(), offset, true, Prefs::default())
+            } else {
+                match Prefs::load(simulate || capture.is_some()) {
+                    Ok(prefs) => App::from_prefs(cc.egui_ctx.clone(), offset, simulate, prefs),
+                    Err(error) => return Ok(Box::new(ConfigError(error))),
+                }
+            };
+            if mila || capture.is_some() {
+                if capture.is_some() {
+                    app.prefs.es100 = mila;
+                }
+                if mila {
+                    if demo {
+                        app.prefs.program = 24;
+                    }
+                    app.device_open = true;
+                    app.collapsed = false;
+                }
+            }
             if let Some((path, usb)) = capture.clone() {
                 app.start_capture(&cc.egui_ctx, path, usb);
             }
@@ -96,11 +124,26 @@ fn main() -> eframe::Result<()> {
     )
 }
 
+struct ConfigError(String);
+impl eframe::App for ConfigError {
+    fn ui(&mut self, root: &mut egui::Ui, _: &mut eframe::Frame) {
+        egui::CentralPanel::default().show_inside(root, |ui| {
+            ui.heading("Cannot load KohdaLab Anneal settings");
+            ui.label(&self.0);
+            ui.label("Check the file and permissions, then restart. No furnace was connected.");
+        });
+    }
+}
+
 // ------------------------------------------------------------ preferences
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 struct Prefs {
+    /// Operator intent only. The app cannot sense or switch mains power.
+    parked: bool,
+    es100: bool,
+    serial_port: String,
     /// Furnace name shown on its card and in the log (`A`, `B`, `C`).
     name: String,
     /// USB port of this furnace's bridge (`kohdalab-anneal-cli usb`); empty
@@ -155,6 +198,9 @@ fn legacy_prefs_path() -> PathBuf {
 impl Default for Prefs {
     fn default() -> Self {
         Self {
+            parked: false,
+            es100: false,
+            serial_port: String::new(),
             name: "A".into(),
             port: String::new(),
             label: String::new(),
@@ -174,30 +220,93 @@ impl Default for Prefs {
 }
 
 fn prefs_path() -> PathBuf {
-    app_root().join("config").join("config.json")
+    app_root()
+        .join("config")
+        .join(if std::env::args().any(|a| a == "--mila-3000") {
+            "mila-3000.json"
+        } else if std::env::args().any(|a| a == "--multi-furnace") {
+            "multi-furnace.json"
+        } else {
+            "config.json"
+        })
 }
 
 impl Prefs {
-    fn read(path: &Path) -> Option<Self> {
-        serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+    fn model(&self) -> &'static str {
+        if self.es100 { "MILA-3000" } else { "MILA-5000" }
+    }
+    fn assigned_port(&self) -> &str {
+        if self.es100 {
+            &self.serial_port
+        } else {
+            &self.port
+        }
     }
 
-    /// Settings from `~/.kohdalab/anneal/config/config.json`. When that file
-    /// does not exist yet, 0.1.0 settings are imported once and saved there;
-    /// the old file and the old log and recipe folders are left as they are.
-    fn load() -> Self {
+    fn multi_defaults() -> Self {
+        Self {
+            stations: vec![
+                Self {
+                    name: "B".into(),
+                    es100: true,
+                    ..Default::default()
+                },
+                Self {
+                    name: "C".into(),
+                    parked: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn read(path: &Path) -> std::io::Result<Self> {
+        let bytes = std::fs::read(path)?;
+        let prefs: Self = serde_json::from_slice(&bytes)?;
+        if prefs.stations.len() >= MAX_STATIONS
+            || prefs.stations.iter().any(|s| !s.stations.is_empty())
+            || std::iter::once(&prefs).chain(&prefs.stations).any(|s| {
+                s.interval_s <= 0.0
+                    || Duration::try_from_secs_f64(s.interval_s).is_err()
+                    || s.sim_speed <= 0.0
+            })
+        {
+            return Err(std::io::Error::other(
+                "Invalid furnace list or sampling settings",
+            ));
+        }
+        Ok(prefs)
+    }
+
+    fn load(isolated: bool) -> Result<Self, String> {
         let path = prefs_path();
-        if path.exists() {
-            return Self::read(&path).unwrap_or_default();
-        }
-        match Self::read(&legacy_prefs_path()) {
-            Some(old) => {
-                let prefs = old.migrated(&legacy_documents(), &Self::default());
-                prefs.save();
-                prefs
+        let load = || -> std::io::Result<Self> {
+            match Self::read(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                result => return result,
             }
-            None => Self::default(),
-        }
+            if path.ends_with("multi-furnace.json") {
+                return Ok(Self::multi_defaults());
+            }
+            if path.ends_with("mila-3000.json") {
+                return Ok(Self {
+                    es100: true,
+                    ..Default::default()
+                });
+            }
+            if isolated {
+                return Ok(Self::default());
+            }
+            let prefs = match Self::read(&legacy_prefs_path()) {
+                Ok(old) => old.migrated(&legacy_documents(), &Self::default()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+                Err(e) => return Err(std::io::Error::other(format!("Legacy settings: {e}"))),
+            };
+            prefs.persist(&path, true)?;
+            Self::read(&path)
+        };
+        load().map_err(|e| format!("{} — {e}", path.display()))
     }
 
     /// Folders still at their 0.1.0 defaults move to the new defaults;
@@ -212,18 +321,24 @@ impl Prefs {
         self
     }
 
-    /// Write atomically: a temporary file in the same folder, then rename.
-    fn save(&self) {
-        let path = prefs_path();
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Ok(text) = serde_json::to_string_pretty(self) {
-            let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, text).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
+    fn persist(&self, path: &Path, create_only: bool) -> std::io::Result<()> {
+        let dir = path
+            .parent()
+            .ok_or_else(|| std::io::Error::other("Missing config directory"))?;
+        std::fs::create_dir_all(dir)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer_pretty(&mut tmp, self)?;
+        tmp.as_file().sync_all()?;
+        if create_only {
+            if let Err(e) = tmp.persist_noclobber(path)
+                && e.error.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(e.error);
             }
+        } else {
+            tmp.persist(path).map_err(|e| e.error)?;
         }
+        Ok(())
     }
 }
 
@@ -261,10 +376,26 @@ enum Origin {
     File(PathBuf),
 }
 
+const RUN_CHECKS: [&str; 6] = [
+    "Furnace, program, targets and times match the sample",
+    "Cooling water is flowing and the gas is set",
+    "Sample is in place and the chamber is closed",
+    "Over-temperature protection and interlocks are enabled",
+    "Panel alarms and the HEAT switch have been checked",
+    "I will stay at the furnace throughout the run",
+];
+type RunChecks = [bool; RUN_CHECKS.len()];
+const UNCHECKED: RunChecks = [false; RUN_CHECKS.len()];
+
+fn checklist_ready(ready: bool, checks: &RunChecks) -> bool {
+    ready && checks.iter().all(|&checked| checked)
+}
+
 enum Confirm {
     Write(u8),
+    Create(u8),
     /// Run this program; the controller is switched to it first if needed.
-    Run(u8),
+    Run(u8, RunChecks),
     /// Discard unsaved editor changes for an empty recipe.
     New,
     /// Discard unsaved editor changes and show this program.
@@ -282,6 +413,7 @@ struct Message {
 }
 
 struct Station {
+    stored: Vec<(u8, u8)>,
     worker: WorkerHandle,
     prefs: Prefs,
     saved_prefs: Prefs,
@@ -320,8 +452,9 @@ struct Station {
     pending_run: Option<(u8, std::time::Instant)>,
     /// Pending preference change: saved and applied once editing settles.
     prefs_changed_at: Option<std::time::Instant>,
-    /// One-shot open/close of the Device section on connect/disconnect.
-    device_toggle: Option<bool>,
+    /// Connection settings are independent of the measurement details.
+    device_open: bool,
+    preview_profile: bool,
     /// Recipe folder the recipe path last followed (see `follow_recipe_dir`).
     recipe_dir_seen: PathBuf,
     /// When the latest sample arrived (LIVE vs STALE).
@@ -329,7 +462,7 @@ struct Station {
     file_name: String,
     recipe_path: PathBuf,
     start_log_on_run: bool,
-    /// The card's details (Device, SP/MV, alarms) are hidden.
+    /// The card's details (SP/MV, alarms) are hidden.
     collapsed: bool,
 }
 
@@ -348,7 +481,7 @@ struct App {
     stations: Vec<Station>,
     sel: usize,
     /// "Remove this furnace" was clicked on the selected card.
-    remove_pending: bool,
+    remove_pending: Option<usize>,
     /// Settings card expanded.
     settings_open: bool,
     /// The centre panel (program bar, plot, steps) is shown. Hiding it only
@@ -394,6 +527,7 @@ impl Station {
         let recipe_path = prefs.recipe_dir.join("recipe.anneal.json");
         Self {
             worker,
+            stored: Vec::new(),
             saved_prefs: prefs.clone(),
             prefs,
             link: Link::Disconnected,
@@ -423,7 +557,8 @@ impl Station {
             reconnecting: None,
             pending_run: None,
             prefs_changed_at: None,
-            device_toggle: None,
+            device_open: false,
+            preview_profile: false,
             recipe_dir_seen: PathBuf::new(),
             file_name: String::new(),
             recipe_path,
@@ -442,10 +577,7 @@ struct Capture {
 }
 
 impl App {
-    fn new(ctx: egui::Context, offset: UtcOffset, simulate: bool) -> Self {
-        // --simulate / --demo-capture force simulation for this run only; the
-        // saved source preference is left as it is.
-        let mut prefs = Prefs::load();
+    fn from_prefs(ctx: egui::Context, offset: UtcOffset, simulate: bool, mut prefs: Prefs) -> Self {
         let others: Vec<Prefs> = std::mem::take(&mut prefs.stations);
         let stations = std::iter::once(prefs)
             .chain(others)
@@ -462,10 +594,15 @@ impl App {
             capture: None,
             stations,
             sel: 0,
-            remove_pending: false,
+            remove_pending: None,
             settings_open: true,
             center_open: true,
         };
+        app.sel = app
+            .stations
+            .iter()
+            .position(|s| !s.prefs.parked)
+            .unwrap_or(0);
         app.note(
             Level::Info,
             "Ready. Connect to read the controller; nothing is opened automatically.",
@@ -475,23 +612,44 @@ impl App {
 
     fn start_capture(&mut self, ctx: &egui::Context, path: PathBuf, usb: bool) {
         // Layout check with several simulated furnaces: KOHDALAB_CAPTURE_STATIONS=2|3.
+        let multi = !usb && std::env::args().any(|arg| arg == "--multi-furnace");
         let extra = std::env::var("KOHDALAB_CAPTURE_STATIONS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|_| !usb)
-            .unwrap_or(1)
+            .unwrap_or(if multi { MAX_STATIONS } else { 1 })
             .clamp(1, MAX_STATIONS);
         self.stations.truncate(1);
         self.stations[0].prefs.name = "A".into();
+        self.stations[0].prefs.parked = false;
         for i in 1..extra {
             let mut prefs = self.stations[0].prefs.clone();
             prefs.name = ["A", "B", "C"][i].into();
+            prefs.parked = false;
+            prefs.es100 = multi && i == 1;
+            prefs.program = 1;
             self.stations.push(Station::new(ctx, self.offset, prefs));
         }
         // KOHDALAB_CAPTURE_OFFLINE=1 leaves the last furnace disconnected.
-        let offline = std::env::var("KOHDALAB_CAPTURE_OFFLINE").is_ok() && extra > 1;
+        let offline = (std::env::var("KOHDALAB_CAPTURE_OFFLINE").is_ok() || multi) && extra > 1;
+        // Inspect the initial device controls without opening any port.
+        if !usb && std::env::var("KOHDALAB_CAPTURE_STAGE").as_deref() == Ok("setup") {
+            if offline {
+                self.stations[extra - 1].prefs.parked = true;
+            }
+            self.device_open = true;
+            self.capture = Some(Capture {
+                path,
+                started: std::time::Instant::now(),
+                step: 2,
+                usb,
+                stage: "setup".into(),
+            });
+            return;
+        }
         for i in (1..self.stations.len()).rev() {
             if offline && i == extra - 1 {
+                self.stations[i].prefs.parked = true;
                 continue;
             }
             self.sel = i;
@@ -499,11 +657,18 @@ impl App {
                 .send(Request::SetInterval(Duration::from_millis(250)));
             self.link = Link::Connecting;
             self.worker.send(Request::Connect {
-                source: Source::Simulation { speed: 60.0 },
+                source: if self.prefs.es100 {
+                    Source::Es100 {
+                        port: String::new(),
+                        simulation: Some(60.),
+                    }
+                } else {
+                    Source::Simulation { speed: 60.0 }
+                },
                 node: self.prefs.node,
             });
-            if i == 1 {
-                // Furnace B runs program 2 so the cards differ.
+            if i == 1 && !self.prefs.es100 {
+                // Exercise an independent running furnace.
                 self.worker.send(Request::Run(RunCommand::Run));
             }
         }
@@ -532,7 +697,14 @@ impl App {
         } else {
             self.worker
                 .send(Request::SetInterval(Duration::from_millis(250)));
-            Source::Simulation { speed: 60.0 }
+            if self.prefs.es100 {
+                Source::Es100 {
+                    port: String::new(),
+                    simulation: Some(60.),
+                }
+            } else {
+                Source::Simulation { speed: 60.0 }
+            }
         };
         self.link = Link::Connecting;
         self.worker.send(Request::Connect {
@@ -563,7 +735,9 @@ impl App {
         ctx.request_repaint_after(Duration::from_millis(100));
         if cap.step == 0 && t > 1.5 {
             cap.step = 1;
-            let program = if cap.usb {
+            let program = if self.prefs.es100 {
+                24
+            } else if cap.usb {
                 self.latest
                     .as_ref()
                     .and_then(|s| s.program)
@@ -573,11 +747,16 @@ impl App {
                 1
             };
             self.prefs.program = program;
-            self.worker.send(Request::ReadProgram(program));
+            if !self.editor_matches(program) {
+                self.worker.send(Request::ReadProgram(program));
+            }
         } else if cap.step == 1 && t > 2.5 {
             cap.step = 2;
-            if !cap.usb && cap.stage != "edit" {
-                self.worker.send(Request::Run(RunCommand::Run));
+            if !cap.usb && cap.stage == "checklist" {
+                self.confirm = Some(Confirm::Run(self.prefs.program, UNCHECKED));
+            } else if !cap.usb && cap.stage != "edit" {
+                self.start_log_on_run = false;
+                self.worker.send(self.run_request(self.prefs.program));
             }
             // Layout check: pad the editor to N segments (simulation only).
             if let Some(n) = std::env::var("KOHDALAB_CAPTURE_SEGMENTS")
@@ -594,7 +773,9 @@ impl App {
         } else if cap.step == 2 && cap.stage == "review" && t > 9.0 {
             cap.step = 20;
             self.worker.send(Request::Run(RunCommand::Reset));
-        } else if (cap.step == 2 || cap.step == 20) && t > 12.0 {
+        } else if (cap.step == 2 || cap.step == 20)
+            && t > if cap.stage == "setup" { 1. } else { 12. }
+        {
             cap.step = 3;
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
         } else if cap.step == 3 {
@@ -638,10 +819,15 @@ impl App {
     }
 
     /// One settings file: furnace A's settings with B and C under `stations`.
-    fn save_all_prefs(&self) {
+    fn save_all_prefs(&mut self) {
+        if self.force_simulation || self.capture.is_some() {
+            return;
+        }
         let mut first = self.stations[0].prefs.clone();
         first.stations = self.stations[1..].iter().map(|s| s.prefs.clone()).collect();
-        first.save();
+        if let Err(e) = first.persist(&prefs_path(), false) {
+            self.note(Level::Error, format!("Could not save settings: {e}"));
+        }
     }
 
     fn commit_prefs(&mut self) {
@@ -701,6 +887,7 @@ impl App {
     /// API banner. Works in any state while connected.
     fn emergency_stop(&mut self, via: &str) {
         self.pending_run = None;
+        self.confirm = None;
         if !self.connected() {
             self.note(
                 Level::Error,
@@ -785,6 +972,10 @@ impl App {
 
     /// Program-level settings stored with the segments. Returns true on change.
     fn program_options(&mut self, ui: &mut egui::Ui, info: &ControllerInfo) -> bool {
+        if self.prefs.es100 {
+            ui.weak("ES100 · PID, wait and event settings stay on the controller.");
+            return false;
+        }
         let unit = info.unit_label();
         let scale = info.scale();
         let decimals = info.decimals as usize;
@@ -928,7 +1119,13 @@ impl App {
     }
 
     fn info(&self) -> ControllerInfo {
-        self.info.clone().unwrap_or_else(assumed_info)
+        self.info.clone().unwrap_or_else(|| {
+            if self.prefs.es100 {
+                es100_control::info()
+            } else {
+                assumed_info()
+            }
+        })
     }
 
     fn connected(&self) -> bool {
@@ -967,13 +1164,34 @@ impl App {
     fn drain_events(&mut self) {
         while let Ok(event) = self.worker.rx.try_recv() {
             match event {
+                Event::Directory { programs, selected } => {
+                    if !self.dirty && !matches!(self.origin, Origin::File(_)) {
+                        self.prefs.program = programs
+                            .iter()
+                            .find(|&&(n, _)| n == selected)
+                            .or(programs.first())
+                            .map_or(1, |p| p.0);
+                        self.origin = Origin::New;
+                    }
+                    self.stored = programs;
+                }
+                Event::VerificationLost => {
+                    self.dirty = true;
+                    self.origin = Origin::New;
+                    self.pending_run = None;
+                }
                 Event::Connected {
                     label,
                     info,
                     simulated,
                     alarms,
                     reconnected,
+                    usb_port,
                 } => {
+                    if let Some(port) = usb_port {
+                        self.prefs.port = port;
+                    }
+                    self.prefs.parked = false;
                     self.link = Link::Connected { label, simulated };
                     self.alarms = alarms;
                     self.stall = None;
@@ -993,7 +1211,8 @@ impl App {
                     self.history.clear();
                     self.run_start = None;
                     self.last_run = None;
-                    self.device_toggle = Some(false);
+                    self.device_open = false;
+                    self.preview_profile = false;
                     // Show the chosen program unless the editor holds work.
                     if !self.dirty && !matches!(self.origin, Origin::File(_)) {
                         self.worker.send(Request::ReadProgram(self.prefs.program));
@@ -1004,12 +1223,17 @@ impl App {
                         self.api_disconnected();
                     }
                     self.link = Link::Disconnected;
+                    self.stored.clear();
+                    if matches!(self.origin, Origin::Loaded(_) | Origin::Written(_)) {
+                        self.origin = Origin::New;
+                    }
                     self.stall = None;
                     self.pending_run = None;
                     // A pending Write/Run/Select no longer applies.
                     self.confirm = None;
-                    self.device_toggle = Some(true);
+                    self.device_open = true;
                     self.latest = None;
+                    self.latest_at = None;
                     self.busy = None;
                     self.progress = None;
                     if let Some(r) = reason {
@@ -1019,6 +1243,28 @@ impl App {
                     }
                 }
                 Event::Sample(s) => {
+                    if s.es100
+                        && self
+                            .latest
+                            .as_ref()
+                            .filter(|v| v.es100)
+                            .map(|v| v.diagnostics)
+                            != Some(s.diagnostics)
+                    {
+                        let d = s.diagnostics;
+                        let flags = s.alarms_text();
+                        let flags = if flags.is_empty() { "none" } else { &flags };
+                        let warning =
+                            flags != "none" || d.events.is_none() || d.errors_text() != "none";
+                        self.note(
+                            if warning { Level::Warn } else { Level::Info },
+                            format!(
+                                "ES100 alarms {flags} · Events {} · Error groups {}",
+                                d.events_text(),
+                                d.errors_text()
+                            ),
+                        );
+                    }
                     let previous = self.state();
                     let previous_pv = self.latest.as_ref().and_then(|p| p.pv);
                     if s.run_state.is_operating() && !previous.is_operating() {
@@ -1085,6 +1331,12 @@ impl App {
                     self.dirty = false;
                 }
                 Event::ProgramWritten { number, recipe } => {
+                    self.prefs.program = number;
+                    if self.prefs.es100 {
+                        self.stored.retain(|&(id, _)| id != number);
+                        self.stored.push((number, recipe.segments.len() as u8));
+                        self.stored.sort_unstable();
+                    }
                     let name = self.recipe.name.clone();
                     self.recipe = Recipe { name, ..recipe };
                     self.origin = Origin::Written(number);
@@ -1243,22 +1495,22 @@ impl eframe::App for App {
             });
 
         self.confirm_dialog(&ctx);
-        if std::mem::take(&mut self.remove_pending) {
-            self.remove_station(self.sel);
+        if let Some(index) = self.remove_pending.take() {
+            self.remove_station(index);
         }
     }
 }
 
 impl App {
-    /// Left rail: view switch, Config, one card per furnace, Settings. With
+    /// Left rail: Config, view switch, one card per furnace, Settings. With
     /// the centre hidden (Monitor view) it fills the central area instead.
     fn rail(&mut self, ui: &mut egui::Ui, locked: bool) {
-        self.view_switch(ui);
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(ui, |ui| {
                 ui.add_enabled_ui(!locked, |ui| self.config_card(ui));
-                ui.add_space(10.0);
+                ui.add_space(4.);
+                self.view_switch(ui);
                 for i in 0..self.stations.len() {
                     let sel = std::mem::replace(&mut self.sel, i);
                     let clicked = ui
@@ -1268,7 +1520,7 @@ impl App {
                     if clicked {
                         self.select_station(i);
                     }
-                    ui.add_space(10.0);
+                    ui.add_space(6.0);
                 }
                 if self.stations.len() < MAX_STATIONS
                     && ui
@@ -1278,13 +1530,20 @@ impl App {
                 {
                     self.add_station(ui.ctx());
                 }
-                ui.add_space(10.0);
                 ui.add_enabled_ui(!locked, |ui| self.settings_card(ui));
             });
     }
 
     /// Monitor view (centre hidden): one column per furnace with its live
     /// value, run progress and Stop. Config and Settings stay in Full view.
+    fn active_indices(&self) -> Vec<usize> {
+        self.stations
+            .iter()
+            .enumerate()
+            .filter_map(|(i, st)| (!st.prefs.parked).then_some(i))
+            .collect()
+    }
+
     fn monitor(&mut self, ui: &mut egui::Ui, _locked: bool) {
         self.view_switch(ui);
         // The centre's warnings, for every furnace.
@@ -1298,7 +1557,34 @@ impl App {
             self.api_banner(ui);
             ui.add_space(6.0);
         }
-        let n = self.stations.len();
+        let active = self.active_indices();
+        if active.len() < self.stations.len() {
+            ui.horizontal_wrapped(|ui| {
+                ui.weak("Unused");
+                for i in 0..self.stations.len() {
+                    let st = &self.stations[i];
+                    if st.prefs.parked
+                        && ui
+                            .button(format!("Use {} · {}", st.prefs.name, st.prefs.model()))
+                            .on_hover_text(station_title(&st.prefs))
+                            .clicked()
+                    {
+                        self.select_station(i);
+                        self.prefs.parked = false;
+                        self.collapsed = false;
+                        self.device_open = true;
+                        self.commit_prefs();
+                        self.center_open = true;
+                    }
+                }
+            });
+            ui.add_space(6.);
+        }
+        let n = active.len();
+        if n == 0 {
+            ui.weak("All furnaces are set aside.");
+            return;
+        }
         let gap = 10.0;
         let width =
             ((ui.available_width() - gap * (n as f32 - 1.0)) / n as f32).clamp(260.0, 520.0);
@@ -1308,7 +1594,7 @@ impl App {
             .show(ui, |ui| {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
-                    for i in 0..n {
+                    for i in active {
                         let selected = self.sel;
                         self.sel = i;
                         ui.push_id(("monitor", i), |ui| {
@@ -1355,13 +1641,28 @@ impl App {
             {
                 open = false;
             }
-            if !open {
+            if self.center_open && self.stations.len() > 1 {
+                let online = self
+                    .stations
+                    .iter()
+                    .filter(|s| matches!(s.link, Link::Connected { .. }))
+                    .count();
+                let used = self.active_indices().len();
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{online} / {used} connected"))
+                            .small()
+                            .color(MUTED),
+                    )
+                    .on_hover_text("Furnaces set aside are excluded");
+                });
+            } else if !self.center_open {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     self.emergency_button(ui);
                 });
             }
         });
-        ui.add_space(8.0);
+        ui.add_space(4.0);
         if open != self.center_open {
             self.center_open = open;
             if !open {
@@ -1479,6 +1780,9 @@ impl App {
 
     fn select_station(&mut self, i: usize) {
         if i < self.stations.len() && i != self.sel {
+            if matches!(self.confirm, Some(Confirm::Run(..))) {
+                self.confirm = None;
+            }
             self.commit_prefs();
             self.sel = i;
         }
@@ -1495,10 +1799,16 @@ impl App {
             .unwrap_or("?");
         let mut prefs = self.stations[self.sel].prefs.clone();
         prefs.name = name.into();
+        prefs.parked = false;
+        prefs.label.clear();
+        prefs.program = 1;
         prefs.port.clear();
+        prefs.serial_port.clear();
         prefs.stations.clear();
         self.stations.push(Station::new(ctx, self.offset, prefs));
         self.sel = self.stations.len() - 1;
+        self.collapsed = false;
+        self.device_open = true;
         if self.capture.is_none() {
             self.save_all_prefs();
         }
@@ -1509,13 +1819,18 @@ impl App {
         if self.stations.len() < 2 || i >= self.stations.len() {
             return;
         }
-        if !matches!(self.stations[i].link, Link::Disconnected) {
+        if !matches!(self.stations[i].link, Link::Disconnected)
+            || self.stations[i].reconnecting.is_some()
+        {
             self.note(Level::Warn, "Disconnect the furnace before removing it");
             return;
         }
         let name = self.stations[i].prefs.name.clone();
         // Dropping the station stops its worker thread.
         drop(self.stations.remove(i));
+        if i < self.sel {
+            self.sel -= 1;
+        }
         self.sel = self.sel.min(self.stations.len() - 1);
         if self.capture.is_none() {
             self.save_all_prefs();
@@ -1531,7 +1846,8 @@ impl App {
         }
         let mut pick = None;
         let mut switch = None;
-        ui.horizontal(|ui| {
+        let compact = ui.available_width() < self.stations.len() as f32 * 210. + 125.;
+        ui.horizontal_wrapped(|ui| {
             for i in 0..self.stations.len() {
                 let st = &self.stations[i];
                 let state = match (&st.link, st.latest.as_ref()) {
@@ -1541,7 +1857,9 @@ impl App {
                     }
                     (Link::Connecting, _) => "Connecting…".into(),
                     (Link::Connected { .. }, None) => "Connected".into(),
-                    (Link::Disconnected, _) => "Not connected".into(),
+                    (Link::Disconnected, _) if st.reconnecting.is_some() => "Retrying".into(),
+                    (Link::Disconnected, _) if st.prefs.parked => "Unused".into(),
+                    (Link::Disconnected, _) => "Offline".into(),
                 };
                 let tripped = if st.trip.is_some() {
                     " · auto-stop"
@@ -1557,7 +1875,14 @@ impl App {
                     egui::TextFormat::simple(font.clone(), station_color(i)),
                 );
                 job.append(
-                    &format!("{} · {state}{tripped}", station_title(&st.prefs)),
+                    &format!(
+                        "{} · {state}{tripped}",
+                        if compact {
+                            st.prefs.name.clone()
+                        } else {
+                            station_title(&st.prefs)
+                        }
+                    ),
                     0.0,
                     egui::TextFormat::simple(font, if selected { TEXT } else { MUTED }),
                 );
@@ -1568,28 +1893,27 @@ impl App {
                         if selected { station_color(i) } else { BORDER },
                     ))
                     .corner_radius(8);
-                if ui.add(button).clicked() {
+                if ui
+                    .add(button)
+                    .on_hover_text(format!(
+                        "{} · {} · {}",
+                        station_title(&st.prefs),
+                        st.prefs.model(),
+                        st.prefs.assigned_port()
+                    ))
+                    .clicked()
+                {
                     pick = Some(i);
                 }
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let side = self.stations[0].prefs.side_by_side;
-                if ui
-                    .selectable_label(side, "Side by side")
-                    .on_hover_text("Every furnace's plot in its own column")
-                    .clicked()
-                {
-                    switch = Some(true);
-                }
-                if ui
-                    .selectable_label(!side, "Single")
-                    .on_hover_text("The selected furnace's plot and steps only")
-                    .clicked()
-                {
-                    switch = Some(false);
-                }
-                ui.label(RichText::new("Layout").small().color(MUTED));
-            });
+            let side = self.stations[0].prefs.side_by_side;
+            if ui
+                .selectable_label(side, "Side by side")
+                .on_hover_text("Toggle plots for all furnaces in use")
+                .clicked()
+            {
+                switch = Some(!side);
+            }
         });
         if let Some(on) = switch {
             self.set_side_by_side(on);
@@ -1653,12 +1977,80 @@ fn blink_on(ctx: &egui::Context) -> bool {
 // ------------------------------------------------------------ left rail
 
 impl App {
+    fn group_connectable(&self) -> bool {
+        matches!(self.link, Link::Disconnected)
+            && !self.prefs.parked
+            && self.reconnecting.is_none()
+            && self.busy.is_none()
+    }
+
+    fn group_disconnectable(&self) -> bool {
+        self.connected()
+            && self.fresh_reading()
+            && self.state() == RunState::Reset
+            && self.latest.as_ref().is_some_and(|s| s.mv == Some(0.))
+            && self.busy.is_none()
+            && self.pending_run.is_none()
+            && self.logging.is_none()
+    }
+
+    fn connection_row(&mut self, ui: &mut egui::Ui) {
+        let mut any = false;
+        let mut online = false;
+        let mut safe = true;
+        self.for_each_station(|app| {
+            any |= app.group_connectable();
+            online |= app.connected();
+            safe &= if app.connected() {
+                app.group_disconnectable()
+            } else {
+                app.reconnecting.is_none() && !matches!(app.link, Link::Connecting)
+            };
+        });
+        ui.horizontal(|ui| {
+            let w = (ui.available_width() - ui.spacing().item_spacing.x) / 2.;
+            if ui
+                .add_enabled(
+                    any,
+                    egui::Button::new("All Connect").min_size(Vec2::new(w, 24.)),
+                )
+                .on_hover_text(
+                    "Connect unused ports for enabled furnaces. Skips furnaces set aside.",
+                )
+                .on_disabled_hover_text("No offline furnaces in use")
+                .clicked()
+            {
+                self.for_each_station(|app| {
+                    if app.group_connectable() {
+                        app.connect()
+                    }
+                });
+            }
+            if ui
+                .add_enabled(
+                    online && safe,
+                    egui::Button::new("All Disconnect").min_size(Vec2::new(w, 24.)),
+                )
+                .on_hover_text("Disconnect all idle furnaces. This does not switch power.")
+                .on_disabled_hover_text(
+                    "Requires fresh data, Reset, zero output, no pending work and no logging",
+                )
+                .clicked()
+            {
+                self.for_each_station(|app| {
+                    if app.group_disconnectable() {
+                        app.worker.send(Request::Disconnect)
+                    }
+                });
+            }
+        });
+    }
+
     fn config_card(&mut self, ui: &mut egui::Ui) {
         let info = self.info();
-        card(ui, |ui| {
-            section_title(ui, "Config");
-            ui.add_space(4.0);
-            let half = ((ui.available_width() - 8.0) / 2.0).max(60.0);
+        rail_card(ui, |ui| {
+            ui.label(RichText::new("Config").size(13.));
+            let field_width = ui.available_width() - ui.spacing().item_spacing.x - 72.;
             ui.horizontal(|ui| {
                 let shown = short_path(&self.recipe_path, 24);
                 // Read-only: Browse picks or names the file.
@@ -1668,13 +2060,14 @@ impl App {
                     .corner_radius(6)
                     .inner_margin(egui::Margin::symmetric(8, 4))
                     .show(ui, |ui| {
-                        ui.set_width(half + 34.0 - 16.0);
+                        ui.set_width(field_width - 18.);
                         ui.add(egui::Label::new(RichText::new(shown).color(TEXT)).truncate());
                     })
                     .response
                     .on_hover_text(format!("Recipe file\n{}", self.recipe_path.display()));
                 self.browse_menu(ui, &info);
             });
+            ui.add_space(4.);
             ui.horizontal(|ui| {
                 let third = ((ui.available_width() - 16.0) / 3.0).max(40.0);
                 if ui
@@ -1705,6 +2098,8 @@ impl App {
                     self.save_recipe(&path, &info);
                 }
             });
+            ui.add_space(4.);
+            self.connection_row(ui);
         });
     }
 
@@ -1718,8 +2113,22 @@ impl App {
         self.dirty = false;
     }
 
-    fn connect(&mut self) {
-        let source = if self.simulation() {
+    fn run_request(&self, n: u8) -> Request {
+        Request::RunReviewed {
+            number: n,
+            recipe: self.recipe.clone(),
+            limit: self.prefs.max_sp,
+            require_log: self.start_log_on_run || self.logging.is_some(),
+        }
+    }
+
+    fn connection_source(&self, simulate: bool) -> Source {
+        if self.prefs.es100 {
+            Source::Es100 {
+                port: self.prefs.serial_port.clone(),
+                simulation: simulate.then_some(self.prefs.sim_speed),
+            }
+        } else if simulate {
             Source::Simulation {
                 speed: self.prefs.sim_speed,
             }
@@ -1727,7 +2136,55 @@ impl App {
             Source::Usb {
                 port: Some(self.prefs.port.clone()).filter(|p| !p.is_empty()),
             }
-        };
+        }
+    }
+
+    fn connection_problem(&self, simulation: bool) -> Option<String> {
+        if self.prefs.parked {
+            return Some("Choose Use on the furnace card first".into());
+        }
+        if self.reconnecting.is_some() {
+            return Some("Already reconnecting".into());
+        }
+        if simulation {
+            return None;
+        }
+        let p = &self.prefs;
+        let port = p.assigned_port();
+        if p.es100 && port.is_empty() {
+            return Some("Choose a serial port in Device".into());
+        }
+        for (i, other) in self.stations.iter().enumerate() {
+            if i == self.sel {
+                continue;
+            }
+            let q = &other.prefs;
+            let reserved = match other.link {
+                Link::Connected { simulated, .. } => !simulated,
+                Link::Connecting => true,
+                Link::Disconnected => other.reconnecting.is_some(),
+            };
+            if !p.es100 && !q.es100 && port.is_empty() && (reserved || !q.simulation) {
+                return Some("Choose a fixed USB port for each MILA-5000 in Device".into());
+            }
+            if reserved
+                && ((!port.is_empty() && q.assigned_port().eq_ignore_ascii_case(port))
+                    || (!p.es100 && !q.es100 && q.port.is_empty()))
+            {
+                return Some(format!("Check the port assigned to furnace {}", q.name));
+            }
+        }
+        None
+    }
+
+    fn connect(&mut self) {
+        if let Some(reason) = self.connection_problem(self.simulation()) {
+            self.collapsed = false;
+            self.device_open = true;
+            self.note(Level::Warn, reason);
+            return;
+        }
+        let source = self.connection_source(self.simulation());
         self.link = Link::Connecting;
         self.worker.send(Request::Connect {
             source,
@@ -1737,7 +2194,10 @@ impl App {
 
     fn browse_menu(&mut self, ui: &mut egui::Ui, info: &ControllerInfo) {
         let dir = self.prefs.recipe_dir.clone();
-        ui.menu_button("Browse", |ui| {
+        egui::containers::menu::MenuButton::from_button(
+            egui::Button::new("Browse").min_size(Vec2::new(72., 24.)),
+        )
+        .ui(ui, |ui| {
             ui.set_min_width(260.0);
             ui.label(RichText::new(short_path(&dir, 40)).small().color(MUTED))
                 .on_hover_text(dir.display().to_string());
@@ -1816,8 +2276,7 @@ impl App {
     }
 
     /// One card per furnace, the same for every furnace (family live
-    /// monitor): header with Stop, PV tags, value, output bar, live plot and
-    /// a reserved status line. ▸ opens the details: Device, SP/MV, alarms.
+    /// monitor): identity, Device and Stop, live temperature, trace and details.
     /// The look follows the state: running (amber accent), stopped, not
     /// connected (dimmed); the selected furnace has the selection outline.
     /// Returns true when the card was clicked (select it).
@@ -1828,7 +2287,7 @@ impl App {
         let operating = self.operating();
         let s = self.latest.clone();
         let open = monitor || !self.collapsed;
-        let fill = if !connected {
+        let fill = if self.prefs.parked {
             BG
         } else if operating {
             lerp_color(PANEL, AMBER, 0.06)
@@ -1836,7 +2295,7 @@ impl App {
             PANEL
         };
         let stroke = if selected {
-            Stroke::new(1.5_f32, SELECTION)
+            Stroke::new(1.0_f32, SELECTION)
         } else {
             Stroke::new(0.7_f32, BORDER)
         };
@@ -1845,34 +2304,87 @@ impl App {
             .fill(fill)
             .stroke(stroke)
             .corner_radius(10)
-            .inner_margin(egui::Margin::same(12))
+            .inner_margin(egui::Margin::symmetric(10, 6))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                // Header: details toggle, furnace, Stop.
+                if !monitor {
+                    ui.spacing_mut().item_spacing.y = 2.;
+                }
+                let (state, color) = match &self.link {
+                    Link::Connected { .. } if !self.fresh_reading() && self.latest.is_some() => {
+                        ("Stale", AMBER)
+                    }
+                    Link::Connected { .. } => ("Connected", TEAL),
+                    Link::Connecting => ("Connecting", AMBER),
+                    Link::Disconnected if self.reconnecting.is_some() => ("Retrying", AMBER),
+                    Link::Disconnected if self.prefs.parked => ("Unused", MUTED),
+                    Link::Disconnected => ("Disconnected", MUTED),
+                };
+                let title = format!("{} · {}", self.title(), self.prefs.model());
                 ui.horizontal(|ui| {
-                    if !monitor {
-                        let arrow = if open { "▾" } else { "▸" };
+                    ui.set_row_height(16.);
+                    let w = ui.available_width() - 90.;
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(w, 16.),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.add(egui::Label::new(RichText::new(&title).size(13.)).truncate())
+                                .on_hover_text(&title);
+                        },
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new(state).small().color(color));
+                    });
+                });
+                let simulation = match &self.link {
+                    Link::Connected { simulated, .. } => *simulated,
+                    _ => self.simulation(),
+                };
+                let source = if simulation {
+                    "Simulation"
+                } else if !self.prefs.assigned_port().is_empty() {
+                    self.prefs.assigned_port()
+                } else if self.prefs.es100 {
+                    "Serial"
+                } else {
+                    "Rear USB"
+                };
+                let source = source.to_owned();
+                ui.horizontal(|ui| {
+                    let width = ui.available_width();
+                    let action = if matches!(self.link, Link::Connecting) {
+                        100.
+                    } else {
+                        86.
+                    };
+                    let space = (width - action - 8.).max(70.);
+                    if monitor || self.prefs.parked {
+                        ui.add_sized(
+                            [space, 24.],
+                            egui::Label::new(RichText::new(source).color(MUTED))
+                                .halign(Align::Min)
+                                .truncate(),
+                        );
+                    } else {
+                        let label = format!(
+                            "{}  Device · {source}",
+                            if self.device_open { "▾" } else { "▸" }
+                        );
                         if ui
-                            .small_button(arrow)
-                            .on_hover_text("Show or hide Device, SP/MV and alarms")
+                            .add_sized([space, 24.], egui::Button::new(&label).truncate())
+                            .on_hover_text(format!("{label} — connection and port settings"))
                             .clicked()
                         {
-                            self.collapsed = open;
+                            self.device_open = !self.device_open;
                         }
                     }
-                    station_dot(ui, self.sel);
-                    let title = if self.stations.len() > 1 || !self.prefs.label.trim().is_empty() {
-                        format!("Furnace {}", self.title())
-                    } else {
-                        "Furnace".to_string()
-                    };
-                    section_title(ui, &title);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let size = Vec2::new(action, 24.);
                         let reconnecting = self.reconnecting.is_some();
                         match &self.link {
                             Link::Connected { .. } => {
                                 if ui
-                                    .add(stop_button("Stop"))
+                                    .add(stop_button("Stop").min_size(size))
                                     .on_hover_text(format!(
                                         "Stop furnace {} now (controller Reset)",
                                         self.prefs.name
@@ -1882,9 +2394,23 @@ impl App {
                                     stop = true;
                                 }
                             }
+                            Link::Disconnected if self.prefs.parked => {
+                                if ui
+                                    .add(egui::Button::new("Use").min_size(size))
+                                    .on_hover_text(
+                                        "Restore controls without connecting or switching power",
+                                    )
+                                    .clicked()
+                                {
+                                    self.prefs.parked = false;
+                                    self.collapsed = false;
+                                    self.device_open = true;
+                                    self.commit_prefs();
+                                }
+                            }
                             Link::Disconnected if reconnecting => {
                                 if ui
-                                    .button("Cancel")
+                                    .add(egui::Button::new("Cancel").min_size(size))
                                     .on_hover_text("Stop reconnecting")
                                     .clicked()
                                 {
@@ -1893,7 +2419,7 @@ impl App {
                             }
                             Link::Disconnected => {
                                 if ui
-                                    .add(primary_button("Connect"))
+                                    .add(egui::Button::new("Connect").min_size(size))
                                     .on_hover_text("Open this furnace's controller (reads only)")
                                     .clicked()
                                 {
@@ -1906,9 +2432,23 @@ impl App {
                         }
                     });
                 });
-                // Monitor is for watching: Device settings stay in Full view.
-                if open && !monitor {
+                if self.prefs.parked {
+                    return;
+                }
+                if self.device_open && !monitor {
                     self.device_section(ui, &info);
+                }
+                if !connected
+                    && !self.prefs.parked
+                    && self.reconnecting.is_none()
+                    && matches!(self.link, Link::Disconnected)
+                    && let Some(reason) = self.connection_problem(self.simulation())
+                {
+                    ui.add(egui::Label::new(RichText::new(reason).small().color(AMBER)).wrap());
+                }
+                if let Some(reason) = &self.reconnecting {
+                    ui.colored_label(AMBER, "Lost contact · Retrying")
+                        .on_hover_text(reason);
                 }
                 ui.separator();
                 // Family live monitor: quantity, origin, freshness, badge;
@@ -1923,7 +2463,17 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("PV").strong().color(PV_COLOR));
                     if connected || !self.history.is_empty() {
-                        tag(ui, if simulated { "SIM" } else { "USB" }, MUTED);
+                        tag(
+                            ui,
+                            if simulated {
+                                "SIM"
+                            } else if self.prefs.es100 {
+                                "SERIAL"
+                            } else {
+                                "USB"
+                            },
+                            MUTED,
+                        );
                     }
                     let (state, color) = self.live_state();
                     tag(ui, state, color);
@@ -1967,7 +2517,7 @@ impl App {
                                 MUTED
                             };
                             ui.label(RichText::new(pv_text).size(22.0).monospace().color(color));
-                            ui.label(RichText::new(&unit).size(16.0).monospace().color(color));
+                            ui.label(RichText::new(&unit).size(20.0).monospace().color(color));
                         }
                         if !open {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1995,7 +2545,7 @@ impl App {
                     ui.painter().rect_filled(fill, 3.0, MV_COLOR);
                 }
                 ui.add_space(4.0);
-                let spark_h = if monitor { 140.0 } else { 36.0 };
+                let spark_h = if monitor { 140.0 } else { 44.0 };
                 if self.history.is_empty() {
                     // Same height as the plot, so every card is the same size.
                     let (rect, _) = ui.allocate_exact_size(
@@ -2014,18 +2564,54 @@ impl App {
                         if connected {
                             "Waiting for the first reading"
                         } else {
-                            "Not connected"
+                            "Live plot · Connect to start"
                         },
                         egui::FontId::proportional(12.0),
                         MUTED,
                     );
                 } else {
-                    self.sparkline(ui, &unit, spark_h);
+                    self.sparkline(ui, &unit, spark_h, false);
                 }
                 // Reserved status line: progress while running, otherwise
                 // the state in words.
-                ui.add_space(2.0);
                 self.status_line(ui);
+                if !monitor {
+                    ui.horizontal(|ui| {
+                        let label = if open { "▾  Details" } else { "▸  Details" };
+                        if ui
+                            .small_button(label)
+                            .on_hover_text("Setpoint, heater output and alarms")
+                            .clicked()
+                        {
+                            self.collapsed = open;
+                        }
+                        if let Some(s) = s.as_ref() {
+                            let alarms = s.alarms_text();
+                            let active = !alarms.is_empty();
+                            let text = if active {
+                                format!("AL · {alarms}")
+                            } else {
+                                format!(
+                                    "MV  {} %",
+                                    s.mv.map_or_else(|| "—".into(), |v| format!("{v:.1}"))
+                                )
+                            };
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&text).small().color(if active {
+                                            AMBER
+                                        } else {
+                                            MV_COLOR
+                                        }),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(text);
+                            });
+                        }
+                    });
+                }
                 if open {
                     ui.add_space(6.0);
                     self.live_values(ui, &unit, s.as_ref());
@@ -2045,20 +2631,17 @@ impl App {
     /// disconnected) and the controller model once connected.
     fn device_section(&mut self, ui: &mut egui::Ui, info: &ControllerInfo) {
         let connected = self.connected();
-        let source = if self.simulation() {
-            "Simulation"
-        } else {
-            "Rear USB"
-        };
-        let dot = if connected { "●" } else { "○" };
         let forced = self.force_simulation;
-        // Closed once when a connection is made; the user can reopen it.
-        egui::CollapsingHeader::new(format!("Device · {source}  {dot}"))
-            .id_salt("device")
-            .default_open(!connected)
-            .open(self.device_toggle.take())
-            .show(ui, |ui| {
-                if let Link::Connected { label, .. } = &self.link {
+        ui.push_id("device", |ui| {
+                ui.spacing_mut().item_spacing.y=4.;
+                if self.prefs.es100 && connected {
+                    ui.weak(format!("ES100 · {} programs · mm:ss", self.stored.len()));
+                    ui.weak(if matches!(self.link,Link::Connected{simulated:true,..}) {
+                        "Simulation"
+                    } else {
+                        &self.prefs.serial_port
+                    });
+                } else if let Link::Connected { label, .. } = &self.link {
                     ui.label(
                         RichText::new(format!(
                             "{} v{}.{:02} · {} × {} seg · {}",
@@ -2083,9 +2666,17 @@ impl App {
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
-                                .button("Disconnect")
+                                .add_enabled(
+                                    !self.state().is_controlling()
+                                        && self.busy.is_none()
+                                        && self.pending_run.is_none(),
+                                    egui::Button::new("Disconnect"),
+                                )
+                                .on_disabled_hover_text(
+                                    "Stop the furnace and finish pending operations first",
+                                )
                                 .on_hover_text(
-                                    "Close the connection (the controller keeps running)",
+                                    "Close this connection and its log. Power stays unchanged.",
                                 )
                                 .clicked()
                             {
@@ -2094,71 +2685,151 @@ impl App {
                         });
                     });
                 }
-                ui.add_enabled_ui(!connected, |ui| {
-                    egui::Grid::new("device-grid")
-                        .num_columns(2)
-                        .spacing([8.0, 6.0])
-                        .show(ui, |ui| {
-                            form_label(ui, "Source", 64.0);
-                            ui.add_enabled_ui(!forced, |ui| {
-                                egui::ComboBox::from_id_salt("source")
-                                    .width(150.0)
-                                    .selected_text(source)
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(
-                                            &mut self.prefs.simulation,
-                                            false,
-                                            "Rear USB",
-                                        )
-                                        .on_hover_text("OMRON K3SC USB-RS485 bridge, 0590:001C");
-                                        ui.selectable_value(
-                                            &mut self.prefs.simulation,
-                                            true,
-                                            "Simulation",
-                                        );
-                                    });
-                            })
-                            .response
-                            .on_disabled_hover_text(
-                                "Started with --simulate: simulation only for this run",
-                            );
-                            ui.end_row();
-                            form_label(ui, "Unit no.", 64.0);
-                            ui.add(egui::DragValue::new(&mut self.prefs.node).range(0..=99));
-                            ui.end_row();
-                            form_label(ui, "Label", 64.0);
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.prefs.label)
-                                    .hint_text("e.g. MILA-5000 north")
-                                    .desired_width(150.0)
-                                    .char_limit(24),
-                            )
-                            .on_hover_text("Shown on the card, the selector and the plots");
-                            ui.end_row();
-                            if !self.simulation() {
-                                form_label(ui, "USB port", 64.0);
-                                usb_port_combo(ui, &mut self.prefs.port);
+                ui.add_enabled_ui(
+                    matches!(self.link, Link::Disconnected) && self.reconnecting.is_none(),
+                    |ui| {
+                        egui::Grid::new("device-grid")
+                            .num_columns(2)
+                            .spacing([8.0, 6.0])
+                            .show(ui, |ui| {
+                                form_label(ui, "Furnace", 64.);
+                                let mut es = self.prefs.es100;
+                                ui.horizontal(|ui| {
+                                    ui.selectable_value(&mut es, false, "MILA-5000");
+                                    ui.selectable_value(&mut es, true, "MILA-3000");
+                                });
+                                if es != self.prefs.es100 {
+                                    self.prefs.es100 = es;
+                                    self.prefs.program = 1;
+                                    self.info = None;
+                                    self.alarms = None;
+                                    self.history.clear();
+                                    self.last_run = None;
+                                    self.origin = Origin::New;
+                                    self.confirm = None;
+                                    self.stored.clear();
+                                }
                                 ui.end_row();
-                            }
-                            if self.simulation() {
-                                form_label(ui, "Speed", 64.0);
-                                ui.add(
-                                    egui::DragValue::new(&mut self.prefs.sim_speed)
-                                        .range(1.0..=200.0)
-                                        .suffix(" ×"),
+                                let hardware = if es { "Front RS-232C" } else { "Rear USB" };
+                                form_label(ui, "Source", 64.0);
+                                ui.add_enabled_ui(!forced, |ui| {
+                                    egui::ComboBox::from_id_salt("source")
+                                        .width(150.0)
+                                        .selected_text(if self.simulation() {
+                                            "Simulation"
+                                        } else {
+                                            hardware
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(
+                                                &mut self.prefs.simulation,
+                                                false,
+                                                hardware,
+                                            )
+                                            .on_hover_text(if es {
+                                                "ES100 front port · 9600 8E2 · unit 00"
+                                            } else {
+                                                "OMRON K3SC USB-RS485 bridge, 0590:001C"
+                                            });
+                                            ui.selectable_value(
+                                                &mut self.prefs.simulation,
+                                                true,
+                                                "Simulation",
+                                            );
+                                        });
+                                })
+                                .response
+                                .on_disabled_hover_text(
+                                    "Started with --simulate: simulation only for this run",
                                 );
                                 ui.end_row();
-                            }
-                        });
-                });
+                                form_label(ui, "Unit no.", 64.0);
+                                if es {
+                                    ui.label("00   ·   9600 8E2");
+                                } else {
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.prefs.node).range(0..=99),
+                                    );
+                                }
+                                ui.end_row();
+                                form_label(ui, "Label", 64.0);
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.prefs.label)
+                                        .hint_text("e.g. MILA-5000 north")
+                                        .desired_width(150.0)
+                                        .char_limit(24),
+                                )
+                                .on_hover_text("Shown on the card, the selector and the plots");
+                                ui.end_row();
+                                if !self.simulation() && es {
+                                    form_label(ui, "Serial port", 64.);
+                                    let port = &mut self.prefs.serial_port;
+                                    egui::ComboBox::from_id_salt("es100-port")
+                                        .width(150.)
+                                        .selected_text(if port.is_empty() {
+                                            "Choose port"
+                                        } else {
+                                            port.as_str()
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            let mut ports =
+                                                serialport::available_ports().unwrap_or_default();
+                                            ports.sort_by_key(|p| {
+                                                (
+                                                    p.port_name.starts_with("/dev/ttyS"),
+                                                    p.port_name.clone(),
+                                                )
+                                            });
+                                            if ports.is_empty() {
+                                                ui.weak("No serial ports found");
+                                            }
+                                            for p in ports {
+                                                let label = match p.port_type {
+                                                    serialport::SerialPortType::UsbPort(u) => {
+                                                        format!(
+                                                            "{} · {}",
+                                                            p.port_name,
+                                                            u.manufacturer.unwrap_or_default()
+                                                        )
+                                                    }
+                                                    _ => p.port_name.clone(),
+                                                };
+                                                ui.selectable_value(port, p.port_name, label);
+                                            }
+                                        });
+                                    ui.end_row();
+                                } else if !self.simulation() {
+                                    form_label(ui, "USB port", 64.0);
+                                    usb_port_combo(ui, &mut self.prefs.port);
+                                    ui.end_row();
+                                }
+                                if self.simulation() {
+                                    form_label(ui, "Speed", 64.0);
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.prefs.sim_speed)
+                                            .range(1.0..=200.0)
+                                            .suffix(" ×"),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+                    },
+                );
+                if matches!(self.link,Link::Disconnected) && self.reconnecting.is_none()
+                    && ui.button("Set aside").on_hover_text("Keep this furnace configured but out of monitoring until Use. Power is unchanged.").clicked(){
+                    self.prefs.parked=true;
+                    self.confirm=None;
+                    self.commit_prefs();
+                }
                 if self.stations.len() > 1
-                    && !connected
+                    && matches!(self.link, Link::Disconnected)
+                    && self.reconnecting.is_none()
                     && ui
                         .small_button("Remove this furnace")
                         .on_hover_text("Remove it from this window; its settings are deleted")
                         .clicked()
                 {
-                    self.remove_pending = true;
+                    self.remove_pending = Some(self.sel);
                 }
             });
     }
@@ -2189,7 +2860,7 @@ impl App {
     /// One reserved two-row block under the plot: run progress while the
     /// controller runs, otherwise the state, program and any automatic stop.
     fn status_line(&self, ui: &mut egui::Ui) {
-        let h = 30.0;
+        let h = if self.operating() { 30.0 } else { 15.0 };
         ui.allocate_ui_with_layout(
             Vec2::new(ui.available_width(), h),
             Layout::top_down(Align::Min),
@@ -2211,9 +2882,18 @@ impl App {
                         .map(|p| format!(" · program {p}"))
                         .unwrap_or_default();
                     let text = match &self.link {
+                        Link::Connected { .. } if !self.fresh_reading() => {
+                            "Waiting for fresh readings".to_string()
+                        }
                         Link::Connected { .. } => match self.state() {
                             RunState::End => format!("Program ended{program}"),
-                            _ => format!("Stopped{program} · heating off"),
+                            RunState::Reset
+                                if self.latest.as_ref().is_some_and(|s| s.mv == Some(0.)) =>
+                            {
+                                format!("Stopped{program} · heating off")
+                            }
+                            RunState::Reset => format!("Reset{program} · check output"),
+                            _ => "Controller state unknown".to_string(),
                         },
                         Link::Connecting => "Connecting…".to_string(),
                         Link::Disconnected if self.history.is_empty() => {
@@ -2265,46 +2945,105 @@ impl App {
         });
     }
 
+    fn es100_alarm_row(&self, ui: &mut egui::Ui, s: Option<&Snapshot>) {
+        let d = s
+            .filter(|v| v.es100 && self.fresh_reading())
+            .map(|v| v.diagnostics)
+            .unwrap_or_default();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.;
+            for ((name, description), value) in [
+                ("Wait", "Wait alarm"),
+                ("Heater", "Heater burnout alarm"),
+                ("Count", "ON/OFF count alarm"),
+            ]
+            .into_iter()
+            .zip(d.flags())
+            {
+                let (state, fill, color) = match value {
+                    Some(true) if name == "Heater" => ("ON", STOP, Color32::WHITE),
+                    Some(true) => ("ON", BUTTON, AMBER),
+                    Some(false) => ("off", BUTTON, TEXT),
+                    None => ("—", BUTTON, MUTED),
+                };
+                egui::Frame::new()
+                    .fill(fill)
+                    .corner_radius(5)
+                    .inner_margin(egui::Margin::symmetric(5, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("{name} {state}"))
+                                .small()
+                                .color(color),
+                        )
+                    })
+                    .response
+                    .on_hover_text(format!(
+                        "{description} · {}",
+                        if value.is_none() {
+                            "unavailable"
+                        } else {
+                            state
+                        }
+                    ));
+            }
+        });
+        let events = d.events_text();
+        let groups = d.errors_text();
+        let line = format!("Events {events}  ·  Errors {groups}");
+        let color = if groups == "none" && d.events.is_some() {
+            MUTED
+        } else {
+            AMBER
+        };
+        ui.add(egui::Label::new(RichText::new(&line).small().color(color)).truncate())
+        .on_hover_text(format!("{line}\nActive event numbers and raw error group codes. Check assignments on the panel."));
+    }
+
     /// Alarm 1–4 chips and one reserved line for an automatic Reset or a
     /// heating warning. Over-temperature alarms are red when ON; deviation
     /// alarms (ON whenever PV is above SP on this furnace) are amber.
     fn alarm_row(&self, ui: &mut egui::Ui, info: &ControllerInfo, s: Option<&Snapshot>) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Alarms").small().color(MUTED));
-            for n in 1..=4 {
-                let alarm = self.alarms.map(|a| a[n - 1]);
-                let on = s.is_some_and(|s| s.alarm(n));
-                let over = alarm.is_some_and(|a| a.is_over_temperature());
-                let used = alarm.is_none_or(|a| a.kind != 0);
-                let (fill, text) = match (on, over) {
-                    (true, true) => (STOP, Color32::WHITE),
-                    (true, false) => (BUTTON, AMBER),
-                    (false, _) if used => (BUTTON, TEXT),
-                    _ => (BUTTON, MUTED),
-                };
-                let label = if over {
-                    format!("AL{n} OT")
-                } else {
-                    format!("AL{n}")
-                };
-                let hover = match alarm {
-                    Some(a) => format!(
-                        "Alarm {n}: {} — {}{}",
-                        a.kind_label(),
-                        a.condition(info),
-                        if on { " · ON now" } else { " · off" }
-                    ),
-                    None => format!("Alarm {n}{}", if on { ": ON now" } else { "" }),
-                };
-                egui::Frame::new()
-                    .fill(fill)
-                    .corner_radius(6)
-                    .inner_margin(egui::Margin::symmetric(6, 1))
-                    .show(ui, |ui| ui.label(RichText::new(label).small().color(text)))
-                    .response
-                    .on_hover_text(hover);
-            }
-        });
+        if self.prefs.es100 {
+            self.es100_alarm_row(ui, s);
+        } else {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Alarms").small().color(MUTED));
+                for n in 1..=4 {
+                    let alarm = self.alarms.map(|a| a[n - 1]);
+                    let on = s.is_some_and(|s| s.alarm(n));
+                    let over = alarm.is_some_and(|a| a.is_over_temperature());
+                    let used = alarm.is_none_or(|a| a.kind != 0);
+                    let (fill, text) = match (on, over) {
+                        (true, true) => (STOP, Color32::WHITE),
+                        (true, false) => (BUTTON, AMBER),
+                        (false, _) if used => (BUTTON, TEXT),
+                        _ => (BUTTON, MUTED),
+                    };
+                    let label = if over {
+                        format!("AL{n} OT")
+                    } else {
+                        format!("AL{n}")
+                    };
+                    let hover = match alarm {
+                        Some(a) => format!(
+                            "Alarm {n}: {} — {}{}",
+                            a.kind_label(),
+                            a.condition(info),
+                            if on { " · ON now" } else { " · off" }
+                        ),
+                        None => format!("Alarm {n}{}", if on { ": ON now" } else { "" }),
+                    };
+                    egui::Frame::new()
+                        .fill(fill)
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(6, 1))
+                        .show(ui, |ui| ui.label(RichText::new(label).small().color(text)))
+                        .response
+                        .on_hover_text(hover);
+                }
+            });
+        }
         let over = self
             .alarms
             .and_then(|a| a.into_iter().find(Alarm::is_over_temperature))
@@ -2317,6 +3056,7 @@ impl App {
         ui.label(
             RichText::new(match (&over, self.connected()) {
                 (Some(c), _) => format!("Over-temperature alarm: {c} · {guard}"),
+                (None, true) if self.prefs.es100 => format!("PV and output monitoring · {guard}"),
                 (None, true) => format!("No over-temperature alarm on the controller · {guard}"),
                 (None, false) => format!("Alarms are read on connect · {guard}"),
             })
@@ -2340,13 +3080,15 @@ impl App {
 
     /// LIVE / STALE / HELD / WAITING, as in IV and TRKR. STALE: no sample
     /// for three poll intervals. HELD: disconnected, last trace kept.
+    fn fresh_reading(&self) -> bool {
+        self.connected()
+            && self
+                .latest_at
+                .is_some_and(|at| at.elapsed().as_secs_f64() <= 3. * self.prefs.interval_s.max(1.))
+    }
     fn live_state(&self) -> (&'static str, Color32) {
         match (self.connected(), self.latest_at) {
-            (true, Some(at))
-                if at.elapsed().as_secs_f64() > 3.0 * self.prefs.interval_s.max(1.0) =>
-            {
-                ("STALE", AMBER)
-            }
+            (true, Some(_)) if !self.fresh_reading() => ("STALE", AMBER),
             (true, Some(_)) => ("LIVE", PLOT_BLUE),
             (true, None) => ("WAITING", MUTED),
             (false, _) if !self.history.is_empty() => ("HELD", MUTED),
@@ -2369,7 +3111,7 @@ impl App {
     /// PV and SP over the last minutes under the live value (family live
     /// monitor). The window grows from one to ten minutes: a furnace changes
     /// over minutes, so the family's 30 s would show a flat line.
-    fn sparkline(&self, ui: &mut egui::Ui, unit: &str, height: f32) {
+    fn sparkline(&self, ui: &mut egui::Ui, unit: &str, height: f32, large: bool) {
         let now = self.history.back().map(|s| s.t).unwrap_or(0.0);
         let first = self.history.front().map(|s| s.t).unwrap_or(now);
         let window = (now - first).clamp(60.0, 600.0);
@@ -2392,7 +3134,7 @@ impl App {
             .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
                 (lo.min(p[1]), hi.max(p[1]))
             });
-        let mut plot = Plot::new(("sparkline", self.sel))
+        let mut plot = Plot::new(("sparkline", self.sel, large))
             .height(height)
             .show_background(false)
             .show_axes([true, true])
@@ -2404,6 +3146,12 @@ impl App {
             .include_x(-window / 60.0)
             .include_x(0.0)
             .label_formatter(|_, _| String::new());
+        if large {
+            plot = plot
+                .legend(Legend::default().background_alpha(0.45))
+                .y_axis_label(format!("Temperature ({unit})"))
+                .x_axis_label("Time relative to latest reading (min)");
+        }
         if lo.is_finite() && hi - lo < 10.0 {
             let mid = (lo + hi) / 2.0;
             plot = plot.include_y(mid - 5.0).include_y(mid + 5.0);
@@ -2421,6 +3169,9 @@ impl App {
                     .width(1.5_f32),
             );
         });
+        if large {
+            return;
+        }
         let age = match self.latest_at {
             Some(at) if self.connected() => {
                 format!("updated {:.1} s ago", at.elapsed().as_secs_f64())
@@ -2442,7 +3193,7 @@ impl App {
         } else {
             "Settings".to_string()
         };
-        card(ui, |ui| {
+        rail_card(ui, |ui| {
             ui.horizontal(|ui| {
                 let arrow = if self.settings_open { "▾" } else { "▸" };
                 if ui
@@ -2452,7 +3203,7 @@ impl App {
                 {
                     self.settings_open = !self.settings_open;
                 }
-                section_title(ui, &title);
+                ui.label(RichText::new(&title).size(13.));
             });
             if !self.settings_open {
                 return;
@@ -2499,6 +3250,18 @@ impl App {
     }
 }
 
+fn rail_card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(PANEL)
+        .stroke(Stroke::new(1.0_f32, BORDER))
+        .corner_radius(10)
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        });
+}
+
 fn path_field(ui: &mut egui::Ui, path: &mut PathBuf) {
     let mut text = path.display().to_string();
     let response = ui
@@ -2535,12 +3298,28 @@ impl App {
         }
         match mode {
             CenterMode::Edit => {
+                let available = self.connected() || !self.history.is_empty();
+                if available {
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.preview_profile, false, "Live plot");
+                        ui.selectable_value(&mut self.preview_profile, true, "Program profile");
+                        if !self.preview_profile {
+                            let (state, color) = self.live_state();
+                            tag(ui, state, color);
+                        }
+                    });
+                }
+                let preview = !available || self.preview_profile;
+                if !preview {
+                    let height = (ui.available_height() * 0.52).max(100.);
+                    self.live_plot(ui, height);
+                }
                 ui.separator();
                 ui.allocate_ui_with_layout(
                     Vec2::new(ui.available_width(), ui.available_height()),
                     Layout::top_down(Align::Min),
                     |ui| {
-                        ui.add_enabled_ui(!locked, |ui| self.segments(ui, true))
+                        ui.add_enabled_ui(!locked, |ui| self.segments(ui, preview))
                             .inner
                     },
                 );
@@ -2616,7 +3395,7 @@ impl App {
 
     /// Side-by-side layout: chosen and more than one furnace.
     fn side_by_side(&self) -> bool {
-        self.stations.len() > 1 && self.stations[0].prefs.side_by_side
+        !self.prefs.parked && self.stations[0].prefs.side_by_side && self.active_indices().len() > 1
     }
 
     fn set_side_by_side(&mut self, on: bool) {
@@ -2635,14 +3414,15 @@ impl App {
             self.run_progress(ui);
         }
         ui.add_space(4.0);
-        let n = self.stations.len();
+        let active = self.active_indices();
+        let n = active.len();
         let gap = 10.0;
         let width = ((ui.available_width() - gap * (n as f32 - 1.0)) / n as f32).max(120.0);
         let height = (ui.available_height() * 0.58).max(200.0);
         let mut pick = None;
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            for i in 0..n {
+            for i in active {
                 let selected = self.sel;
                 self.sel = i;
                 ui.allocate_ui_with_layout(
@@ -2779,7 +3559,11 @@ impl App {
         let (rect, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), 10.0), egui::Sense::hover());
         let painter = ui.painter_at(rect);
-        let mut text = format!("Segment {seg}");
+        let mut text = if s.es100 {
+            format!("Step {}", seg - 1)
+        } else {
+            format!("Segment {seg}")
+        };
         if let Some(r) = recipe {
             let total = r.total_seconds().max(1.0);
             let cur = r.segments.get(seg - 1).map(|x| x.time_s).unwrap_or(0.0);
@@ -2829,8 +3613,12 @@ impl App {
                 _ => format!("→ {} {}", self.temp(target), info.unit_label()),
             };
             text = format!(
-                "{seg}/{} · {kind} · {} left · ends {:02}:{:02}",
-                r.segments.len(),
+                "{} · {kind} · {} left · ends {:02}:{:02}",
+                if s.es100 {
+                    format!("Step {}", seg - 1)
+                } else {
+                    format!("{seg}/{}", r.segments.len())
+                },
                 e5ar::format_duration(left),
                 end.hour(),
                 end.minute()
@@ -2857,7 +3645,14 @@ impl App {
         let seg = s.and_then(|s| s.segment).unwrap_or(0) as usize;
         let left = s.and_then(|s| s.segment_remaining_s).unwrap_or(0.0);
         ui.horizontal(|ui| {
-            section_title(ui, "Segments");
+            section_title(
+                ui,
+                if self.prefs.es100 {
+                    "ES100 steps · zero-based"
+                } else {
+                    "Segments"
+                },
+            );
         });
         let Some(recipe) = self.running_recipe() else {
             ui.add_space(6.0);
@@ -2901,7 +3696,10 @@ impl App {
                                 let r = RichText::new(t).color(color);
                                 if strong { r.strong() } else { r }
                             };
-                            ui.label(cell(format!("{n:>2}")).monospace());
+                            ui.label(
+                                cell(format!("{:>2}", if self.prefs.es100 { i } else { n }))
+                                    .monospace(),
+                            );
                             ui.label(cell(steps[i].label().to_string()));
                             ui.label(cell(format!(
                                 "{} {}",
@@ -2931,15 +3729,15 @@ impl App {
                 Level::Warn,
                 format!("Run of program {n} cancelled: the controller left Stopped"),
             );
-        } else if s.program == Some(n as i32) && self.busy.is_none() {
-            self.pending_run = None;
-            self.worker.send(Request::Run(RunCommand::Run));
-        } else if since.elapsed() > PENDING_RUN_TIMEOUT {
+        } else if since.elapsed() > PENDING_RUN_TIMEOUT || !self.editor_matches(n) {
             self.pending_run = None;
             self.note(
                 Level::Error,
-                format!("Program {n} was not selected on the controller; nothing was started"),
+                format!("Run canceled. Review program {n} and the controller selection."),
             );
+        } else if s.program == Some(n as i32) && self.busy.is_none() {
+            self.pending_run = None;
+            self.worker.send(self.run_request(n));
         }
     }
 
@@ -2974,6 +3772,36 @@ impl App {
         }
     }
 
+    fn save_as_menu(&mut self, ui: &mut egui::Ui, idle: bool) {
+        let used: usize = self.stored.iter().map(|&(_, k)| k as usize).sum();
+        let valid = idle
+            && self.state() == RunState::Reset
+            && self.pending_run.is_none()
+            && used + self.recipe.segments.len() <= 400
+            && self.stored.len() < 99
+            && es100_control::check_recipe(&self.recipe, &self.limits()).is_ok();
+        ui.add_enabled_ui(valid, |ui| {
+            ui.menu_button("Save as…", |ui| {
+                ui.label(format!(
+                    "Empty programs · {} free steps",
+                    400usize.saturating_sub(used)
+                ));
+                egui::ScrollArea::vertical()
+                    .max_height(200.)
+                    .show(ui, |ui| {
+                        for id in 1..=99 {
+                            if !self.stored.iter().any(|&(k, _)| k == id)
+                                && ui.button(format!("Program {id}")).clicked()
+                            {
+                                self.confirm = Some(Confirm::Create(id));
+                                ui.close();
+                            }
+                        }
+                    });
+            });
+        });
+    }
+
     fn write_block_reason(&self) -> Option<String> {
         if !self.connected() {
             return Some("Connect first".into());
@@ -2986,6 +3814,23 @@ impl App {
                 "Save needs the program stopped (now {})",
                 state_text(self.state())
             ));
+        }
+        if self.prefs.es100 {
+            if !self.stored.iter().any(|&(id, _)| id == self.prefs.program) {
+                return Some("Choose Save as to create a new program".into());
+            }
+            if let Some(&(_, count)) = self
+                .stored
+                .iter()
+                .find(|&&(id, _)| id == self.prefs.program)
+                && count as usize != self.recipe.segments.len()
+            {
+                return Some(format!(
+                    "Use Save as for {} steps or match this slot ({count})",
+                    self.recipe.segments.len()
+                ));
+            }
+            return es100_control::check_recipe(&self.recipe, &self.limits()).err();
         }
         let issues = self.recipe.validate(&self.info(), &self.limits());
         issues.first().map(|i| format!("Fix: {i}"))
@@ -3000,10 +3845,25 @@ impl App {
     fn control_bar(&mut self, ui: &mut egui::Ui, locked: bool) {
         let info = self.info();
         let gap = 10.0;
-        let run_w = 300.0;
-        let program_w = (ui.available_width() - run_w - gap).max(320.0);
+        let available = ui.available_width();
+        let stacked = available < 590.;
+        let run_w = if stacked {
+            available
+        } else {
+            (available - 314.).clamp(274., 300.)
+        };
+        let program_w = if stacked {
+            available
+        } else {
+            available - run_w - gap
+        };
         let min_h = 118.0;
-        ui.horizontal_top(|ui| {
+        let layout = if stacked {
+            Layout::top_down(Align::Min)
+        } else {
+            Layout::left_to_right(Align::Min)
+        };
+        ui.allocate_ui_with_layout(Vec2::new(available, 0.), layout, |ui| {
             ui.spacing_mut().item_spacing.x = gap;
             ui.allocate_ui_with_layout(
                 Vec2::new(program_w, 0.0),
@@ -3012,7 +3872,7 @@ impl App {
                     card(ui, |ui| {
                         ui.set_min_height(min_h);
                         ui.add_enabled_ui(!locked, |ui| {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 section_title(ui, "Program");
                                 ui.add_space(4.0);
                                 self.program_picker(ui, &info);
@@ -3062,7 +3922,8 @@ impl App {
         let Some(s) = self.latest.as_ref() else {
             return ("—".into(), MUTED);
         };
-        let seg = |s: &Snapshot| match (s.segment, self.running_recipe()) {
+        let seg = |s: &Snapshot| match (s.panel_step(), self.running_recipe()) {
+            (Some(n), _) if s.es100 => format!(" · step {n}"),
             (Some(n), Some(r)) => format!(" · segment {n}/{}", r.segments.len()),
             (Some(n), None) => format!(" · segment {n}"),
             _ => String::new(),
@@ -3099,18 +3960,31 @@ impl App {
         let idle = self.busy.is_none() && self.pending_run.is_none();
         let n = self.prefs.program;
         let mut choice = n;
-        ui.add_enabled_ui(idle, |ui| {
-            egui::ComboBox::from_id_salt("program-no")
-                .width(56.0)
-                .selected_text(format!("{n}"))
-                .show_ui(ui, |ui| {
-                    for k in 1..=info.program_count {
-                        ui.selectable_value(&mut choice, k, format!("Program {k}"));
-                    }
-                })
-                .response
-                .on_hover_text("Choose a program to show, edit and run");
-        });
+        ui.add_enabled_ui(
+            idle && !(self.prefs.es100 && self.state().is_controlling()),
+            |ui| {
+                egui::ComboBox::from_id_salt("program-no")
+                    .width(56.0)
+                    .selected_text(format!("{n}"))
+                    .show_ui(ui, |ui| {
+                        if self.prefs.es100 && self.connected() {
+                            for &(k, count) in &self.stored {
+                                ui.selectable_value(
+                                    &mut choice,
+                                    k,
+                                    format!("Program {k} · {count} steps"),
+                                );
+                            }
+                            return;
+                        }
+                        for k in 1..=info.program_count {
+                            ui.selectable_value(&mut choice, k, format!("Program {k}"));
+                        }
+                    })
+                    .response
+                    .on_hover_text("Choose a program to show, edit and run");
+            },
+        );
         if choice != n {
             self.switch_program(choice);
         }
@@ -3187,7 +4061,7 @@ impl App {
             }
         });
         ui.add_space(2.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             // Always shown, enabled only with something to save, so the
             // card does not move while editing.
             let block = if saved {
@@ -3205,7 +4079,10 @@ impl App {
             if save.clicked() {
                 self.confirm = Some(Confirm::Write(n));
             }
-            let can_revert = !saved && connected && idle;
+            if self.prefs.es100 {
+                self.save_as_menu(ui,connected && idle);
+            }
+            let can_revert = !saved && connected && idle && !(self.prefs.es100 && self.state().is_controlling());
             if ui
                 .add_enabled(can_revert, egui::Button::new("Revert"))
                 .on_hover_text(format!("Discard the edits and load program {n} again"))
@@ -3255,11 +4132,15 @@ impl App {
         let idle = self.busy.is_none() && self.pending_run.is_none();
         let n = self.prefs.program;
         let matches = self.editor_matches(n);
-        let size = Vec2::new(84.0, 28.0);
+        let size = Vec2::new(
+            ((ui.available_width() - 2. * ui.spacing().item_spacing.x) / 3.).clamp(65., 84.),
+            28.0,
+        );
         // Stop stays reachable whenever connected, even while busy.
         if ui
             .add_enabled(
-                connected && (state != RunState::Reset || self.pending_run.is_some()),
+                connected
+                    && (self.prefs.es100 || state != RunState::Reset || self.pending_run.is_some()),
                 stop_button("Stop").min_size(size),
             )
             .on_hover_text("Stop the program and the control output (controller Reset)")
@@ -3287,7 +4168,8 @@ impl App {
         {
             self.worker.send(Request::Run(RunCommand::Hold));
         }
-        let can_run = connected && idle && state == RunState::Reset && matches;
+        let can_run =
+            connected && idle && state == RunState::Reset && matches && self.run_block(n).is_none();
         let reason = if !connected {
             "Connect first".to_string()
         } else if state == RunState::End {
@@ -3297,7 +4179,7 @@ impl App {
         } else if !matches {
             format!("Save program {n} first: Run starts only what the editor shows")
         } else {
-            "Busy".to_string()
+            self.run_block(n).unwrap_or_else(|| "Busy".into())
         };
         if ui
             .add_enabled(can_run, primary_button(&format!("Run {n}…")).min_size(size))
@@ -3305,7 +4187,7 @@ impl App {
             .on_disabled_hover_text(reason)
             .clicked()
         {
-            self.confirm = Some(Confirm::Run(n));
+            self.confirm = Some(Confirm::Run(n, UNCHECKED));
         }
     }
 
@@ -3322,8 +4204,29 @@ impl App {
         }
     }
 
-    /// Center plot: the current program run, or the last finished one.
-    /// Live values outside a run are in the Furnace panel's sparkline.
+    fn live_plot(&self, ui: &mut egui::Ui, height: f32) {
+        if self.history.is_empty() {
+            let (rect, _) = ui.allocate_exact_size(
+                Vec2::new(ui.available_width(), height),
+                egui::Sense::hover(),
+            );
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                if self.connected() {
+                    "Waiting for first reading"
+                } else {
+                    "Not connected"
+                },
+                egui::FontId::proportional(13.),
+                MUTED,
+            );
+        } else {
+            self.sparkline(ui, self.info().unit_label(), height, true);
+        }
+    }
+
+    /// Show the current or last run, or recent readings for an idle furnace.
     fn trend_plot(&mut self, ui: &mut egui::Ui) {
         let info = self.info();
         let window = self
@@ -3331,18 +4234,7 @@ impl App {
             .map(|start| (start, None))
             .or(self.last_run.map(|(start, end)| (start, Some(end))));
         let Some((start, end)) = window else {
-            let size = Vec2::new(ui.available_width(), ui.available_height().max(40.0));
-            let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-            // Wrapped to the plot's width: in side-by-side columns it is narrow.
-            let galley = ui.painter().layout(
-                "The plot shows a program run from Run to its end.\nLive values are in the Furnace panel."
-                    .to_string(),
-                egui::FontId::proportional(14.0),
-                MUTED,
-                (rect.width() - 24.0).max(60.0),
-            );
-            let pos = rect.center() - galley.size() / 2.0;
-            ui.painter().galley(pos, galley, MUTED);
+            self.live_plot(ui, ui.available_height().max(40.));
             return;
         };
         let in_run = |t: f64| t >= start - 1e-6 && end.is_none_or(|e| t <= e + 1e-6);
@@ -3428,7 +4320,14 @@ impl App {
         let full = self.recipe.segments.len() >= info.segments_per_program as usize;
         let full_text = format!("{} segments is the maximum", info.segments_per_program);
         ui.horizontal(|ui| {
-            section_title(ui, "Segments");
+            section_title(
+                ui,
+                if self.prefs.es100 {
+                    "Steps · MILA-3000"
+                } else {
+                    "Segments"
+                },
+            );
             ui.label(
                 RichText::new(format!(
                     "{} / {}",
@@ -3440,6 +4339,7 @@ impl App {
             );
         });
         ui.add_space(2.0);
+        let es = self.prefs.es100;
         let issue_for = |n: usize| issues.iter().find(|i| i.segment == Some(n));
         // Start of segment 1 as the controller will see it (PV Start setting).
         let start = info.pv_start.start_sp(&self.recipe, self.reset_pv());
@@ -3452,7 +4352,7 @@ impl App {
         // it can highlight the row under the pointer in the same frame.
         ui.vertical(|ui| {
             let want = self.table_height() - 34.0;
-            let table_h = if preview { want.clamp(110.0, ui.available_height() * 0.6) } else { ui.available_height() };
+            let table_h = if preview { want.clamp(110.0, (ui.available_height() * 0.6).max(110.0)) } else { ui.available_height() };
             let plot_h = ui.available_height() - table_h - 8.0;
             let plot_rect = (preview && plot_h >= 120.0)
                 .then(|| ui.allocate_space(Vec2::new(ui.available_width(), plot_h)).1);
@@ -3500,7 +4400,7 @@ impl App {
                                     for (i, seg) in self.recipe.segments.iter_mut().enumerate() {
                                         let bad = issue_for(i + 1);
                                         let num = ui.label(
-                                            RichText::new(format!("{:>2}", i + 1))
+                                            RichText::new(format!("{:>2}", if es{i}else{i+1}))
                                                 .monospace()
                                                 .color(if bad.is_some() { ERROR } else { MUTED }),
                                         );
@@ -3526,7 +4426,7 @@ impl App {
                                         if time.changed() {
                                             edited = true;
                                         }
-                                        if ui
+                                        if es{ui.weak("—");}else if ui
                                             .checkbox(&mut seg.wait, "")
                                             .on_hover_text("Wait: hold the segment end until PV enters the wait band")
                                             .changed()
@@ -3809,7 +4709,7 @@ impl App {
         let info = self.info();
         let prec = info.decimals as usize;
         let opt = |v: Option<f64>| v.map(|v| format!("{v:.prec$}")).unwrap_or("-".into());
-        let rows: Vec<(&str, String)> = vec![
+        let mut rows: Vec<(&str, String)> = vec![
             (
                 "timestamp",
                 s.as_ref()
@@ -3850,9 +4750,9 @@ impl App {
                     .unwrap_or("-".into()),
             ),
             (
-                "segment",
+                if self.prefs.es100 { "step" } else { "segment" },
                 s.as_ref()
-                    .and_then(|s| s.segment)
+                    .and_then(Snapshot::panel_step)
                     .map(|v| v.to_string())
                     .unwrap_or("-".into()),
             ),
@@ -3873,12 +4773,14 @@ impl App {
             (
                 "status_word",
                 s.as_ref()
+                    .filter(|s| !s.es100)
                     .map(|s| format!("{:08X}", s.status))
                     .unwrap_or("-".into()),
             ),
             (
                 "program_status",
                 s.as_ref()
+                    .filter(|s| !s.es100)
                     .map(|s| format!("{:08X}", s.program_status))
                     .unwrap_or("-".into()),
             ),
@@ -3889,7 +4791,11 @@ impl App {
                     .unwrap_or("-".into()),
             ),
             (
-                "comms_writing",
+                if self.prefs.es100 {
+                    "remote_setting"
+                } else {
+                    "comms_writing"
+                },
                 s.as_ref()
                     .map(|s| if s.comm_write() { "on" } else { "off" }.to_string())
                     .unwrap_or("-".into()),
@@ -3898,7 +4804,9 @@ impl App {
                 "eeprom",
                 s.as_ref()
                     .map(|s| {
-                        if s.ram_dirty() {
+                        if s.es100 {
+                            "unavailable"
+                        } else if s.ram_dirty() {
                             "RAM differs"
                         } else {
                             "saved"
@@ -3910,7 +4818,16 @@ impl App {
             (
                 "input",
                 s.as_ref()
-                    .map(|s| if s.input_error() { "error" } else { "ok" }.to_string())
+                    .map(|s| {
+                        if s.input_error() {
+                            "error"
+                        } else if s.es100 {
+                            "flags unavailable"
+                        } else {
+                            "ok"
+                        }
+                        .to_string()
+                    })
                     .unwrap_or("-".into()),
             ),
             (
@@ -3937,6 +4854,29 @@ impl App {
                 },
             ),
         ];
+        if self.prefs.es100 {
+            let d = s
+                .as_ref()
+                .filter(|v| v.es100)
+                .map(|v| v.diagnostics)
+                .unwrap_or_default();
+            let flag = |v: Option<bool>| {
+                match v {
+                    Some(true) => "ON",
+                    Some(false) => "off",
+                    None => "unavailable",
+                }
+                .to_string()
+            };
+            rows.extend([
+                ("waiting", flag(d.wait)),
+                ("wait_alarm", flag(d.wait_alarm)),
+                ("heater_burnout", flag(d.heater_burnout)),
+                ("on_off_count", flag(d.count_alarm)),
+                ("events_on", d.events_text()),
+                ("error_groups", d.errors_text()),
+            ]);
+        }
         egui::Frame::new()
             .stroke(Stroke::new(0.7_f32, BORDER))
             .corner_radius(10)
@@ -3964,8 +4904,9 @@ impl App {
                                 for (k, v) in rows {
                                     ui.label(RichText::new(k).color(MUTED));
                                     ui.add(
-                                        egui::Label::new(RichText::new(v).monospace()).truncate(),
-                                    );
+                                        egui::Label::new(RichText::new(&v).monospace()).truncate(),
+                                    )
+                                    .on_hover_text(v);
                                     ui.end_row();
                                 }
                             });
@@ -4200,6 +5141,175 @@ fn chain_note(recipe: &Recipe) -> Option<String> {
 }
 
 impl App {
+    fn run_block(&self, n: u8) -> Option<String> {
+        if self.prefs.parked {
+            return Some("Choose Use to enable this furnace".into());
+        }
+        if !self.fresh_reading() || self.latest.is_none() {
+            return Some("Waiting for a live temperature reading".into());
+        }
+        if !self.editor_matches(n) || self.prefs.program != n {
+            return Some("Reload and review the program".into());
+        }
+        if let Some(s) = &self.latest {
+            if s.input_error() || s.pv.is_none() || s.mv != Some(0.) {
+                return Some("Check the sensor and heater output".into());
+            }
+            if self.alarms.is_some_and(|alarms| {
+                alarms
+                    .iter()
+                    .enumerate()
+                    .any(|(i, a)| a.is_over_temperature() && s.alarm(i + 1))
+            }) {
+                return Some("Over-temperature alarm active".into());
+            }
+        }
+        self.write_block_reason()
+    }
+
+    fn run_review(&self, ui: &mut egui::Ui, n: u8, checks: &mut RunChecks, start_log: &mut bool) {
+        let info = self.info();
+        let s = self.latest.as_ref();
+        ui.horizontal(|ui| {
+            station_dot(ui, self.sel);
+            ui.heading(format!(
+                "Furnace {}  ·  {}",
+                self.prefs.name,
+                self.prefs.model()
+            ));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let sim = matches!(
+                    self.link,
+                    Link::Connected {
+                        simulated: true,
+                        ..
+                    }
+                );
+                ui.colored_label(
+                    if sim { PLOT_BLUE } else { AMBER },
+                    if sim { "SIMULATION" } else { "LAMP HEATING" },
+                );
+            });
+        });
+        if let Link::Connected { label, .. } = &self.link {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("{}  ·  {label}", self.title()))
+                        .small()
+                        .color(MUTED),
+                )
+                .truncate(),
+            )
+            .on_hover_text(label);
+        }
+        ui.add_space(6.);
+        ui.strong(format!("Program {n}   ·   {}", self.summary(&info)));
+        let sequence = self
+            .recipe
+            .segments
+            .iter()
+            .map(|step| {
+                format!(
+                    "{} {} / {}",
+                    self.temp(step.sp),
+                    info.unit_label(),
+                    e5ar::format_duration(step.time_s)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("   →   ");
+        if self.recipe.segments.len() <= 5 {
+            ui.label(sequence);
+        } else {
+            egui::CollapsingHeader::new("Review targets and durations")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.label(sequence);
+                });
+        }
+        if let Some(p) = s.and_then(|s| s.program)
+            && p != n as i32
+        {
+            ui.colored_label(
+                AMBER,
+                format!("The controller will switch from program {p} to {n}."),
+            );
+        }
+        if let Some(jump) = self.jump_note(&info) {
+            ui.colored_label(AMBER, jump);
+        }
+        if let Some(extra) = chain_note(&self.recipe) {
+            ui.colored_label(
+                AMBER,
+                format!("{extra} · Run continues beyond this profile."),
+            );
+        }
+        if let Some(v) = s {
+            let alarms = v.alarms_text();
+            let text = if alarms.is_empty() { "none" } else { &alarms };
+            let pv = v.pv.map(|v| self.temp(v)).unwrap_or_else(|| "—".into());
+            ui.label(format!("PV {pv} {}   ·   Alarms {text}", info.unit_label()));
+            if v.es100 {
+                ui.colored_label(
+                    AMBER,
+                    format!(
+                        "Experimental · Events {} · Errors {}",
+                        v.diagnostics.events_text(),
+                        v.diagnostics.errors_text()
+                    ),
+                );
+                ui.label("Check mm:ss and protection on the panel. ES100 alarms are display only.");
+            }
+        }
+        if !self.prefs.auto_reset {
+            ui.colored_label(
+                AMBER,
+                "Auto-stop is OFF. The app will not stop heating on a trip.",
+            );
+        } else {
+            let over = self
+                .alarms
+                .and_then(|a| a.into_iter().find(Alarm::is_over_temperature));
+            if let Some(a) = over {
+                ui.label(format!("Over-temperature alarm · {}", a.condition(&info)));
+            } else if !self.prefs.es100 {
+                ui.colored_label(
+                    AMBER,
+                    "No verified over-temperature alarm. Check the panel.",
+                );
+            }
+            ui.weak(format!(
+                "Auto-stop · PV above peak + {PEAK_MARGIN:.0} or {} {} · Output monitoring",
+                self.temp(self.prefs.max_sp + OVERSHOOT_MARGIN),
+                info.unit_label()
+            ));
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.strong("Before starting");
+            let count = checks.iter().filter(|&&v| v).count();
+            ui.colored_label(
+                if count == RUN_CHECKS.len() {
+                    TEAL
+                } else {
+                    MUTED
+                },
+                format!("{count} / {}", RUN_CHECKS.len()),
+            );
+        });
+        ui.spacing_mut().item_spacing.y = 6.;
+        for (checked, label) in checks.iter_mut().zip(RUN_CHECKS) {
+            ui.checkbox(checked, label);
+        }
+        ui.separator();
+        if let Some(path) = &self.logging {
+            ui.colored_label(TEAL, "CSV recording")
+                .on_hover_text(path.display().to_string());
+        } else {
+            ui.checkbox(start_log, "Start CSV recording before Run");
+        }
+    }
+
     fn confirm_dialog(&mut self, ctx: &egui::Context) {
         let Some(confirm) = &self.confirm else { return };
         let info = self.info();
@@ -4209,21 +5319,45 @@ impl App {
         // Write, Select and Run need Reset; a state change while the dialog is
         // open disables the action instead of sending it.
         let ready = self.connected() && self.busy.is_none() && self.state() == RunState::Reset;
-        let allowed = match confirm {
+        let mut checks = match confirm {
+            Confirm::Run(_, v) => *v,
+            _ => UNCHECKED,
+        };
+        let blocked = match confirm {
+            Confirm::Run(n, _) => self.run_block(*n),
+            _ => None,
+        };
+        let run = matches!(confirm, Confirm::Run(..));
+        if blocked.is_some() {
+            checks = UNCHECKED;
+        }
+        let mut allowed = match confirm {
             Confirm::New | Confirm::Switch(_) | Confirm::Open(_) => true,
+            Confirm::Create(_) => ready && self.prefs.es100,
             Confirm::Write(_) => ready,
             // The editor must still show what program n holds.
-            Confirm::Run(n) => ready && self.editor_matches(*n),
+            Confirm::Run(..) => ready && blocked.is_none(),
         };
-        let edited = matches!(confirm, Confirm::Run(n) if !self.editor_matches(*n));
+        let mut stop_other = None;
         let can_stop = self.connected() && self.state().is_controlling();
         let mut stop = false;
         let selected = self.latest.as_ref().and_then(|s| s.program);
-        egui::Modal::new(egui::Id::new("confirm")).show(ctx, |ui| {
-            ui.set_width(420.0);
+        let id = egui::Id::new(("confirm", self.sel));
+        egui::Modal::new(id)
+            .area(egui::Modal::default_area(id).fade_in(false))
+            .frame(egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0_f32,BORDER)).inner_margin(16).corner_radius(12))
+            .show(ctx, |ui| {
+            ui.set_width((if run {500.0_f32}else{420.0}).min(ctx.content_rect().width()-40.));
             match confirm {
+                Confirm::Create(n) => {
+                    ui.heading(format!("Create program {n}{}?",self.on_furnace()));
+                    ui.label(self.summary(&info));
+                    ui.label("The app checks that the slot is empty, temporarily switches Local to Remote and verifies all targets and times.");
+                    ui.colored_label(AMBER,"Check PID, events and program settings on the panel before Run. An interruption can leave a partial program.");
+                }
                 Confirm::Write(n) => {
                     ui.heading(format!("Save to program {n}{}?", self.on_furnace()));
+                    if self.prefs.es100{ui.colored_label(AMBER,"ES100: back up and replace targets and times. Switch Local to Remote temporarily. Check the front panel after any interruption.");}
                     ui.add_space(4.0);
                     ui.label(format!("“{}” · {}", self.recipe.name, self.summary(&info)));
                     if let Some(extra) = chain_note(&self.recipe) {
@@ -4267,93 +5401,32 @@ impl App {
                             .color(MUTED),
                     );
                 }
-                Confirm::Run(n) => {
-                    let p = *n as i32;
-                    ui.heading(format!("Run program {p}{}?", self.on_furnace()));
-                    ui.add_space(4.0);
-                    if selected != Some(p) {
-                        ui.label(format!(
-                            "The controller is set to program {}. It is switched to program {p} first, then started.",
-                            selected.map(|s| s.to_string()).unwrap_or("—".into())
-                        ));
-                    }
-                    ui.label(
-                        RichText::new(
-                            "The lamps heat the chamber. Check cooling water, gas flow, the sample and the over-temperature protection before starting.",
-                        )
-                        .color(AMBER),
-                    );
-                    match &self.logging {
-                        Some(path) => ui.label(
-                            RichText::new(format!(
-                                "CSV log: recording {}",
-                                path.file_name().unwrap_or_default().to_string_lossy()
-                            ))
-                            .color(TEAL),
-                        ),
-                        None => ui.checkbox(&mut start_log, "Start CSV log when Run starts"),
-                    };
-                    let over = self
-                        .alarms
-                        .and_then(|a| a.into_iter().find(Alarm::is_over_temperature));
-                    match (over, self.prefs.auto_reset) {
-                        (Some(a), true) => ui.label(format!(
-                            "Auto-stop on: over-temperature alarm ({}), input error, PV over the program's highest SP + {PEAK_MARGIN:.0}, PV over {} {}, or PV rising with output at 0 %",
-                            a.condition(&info),
-                            self.temp(self.prefs.max_sp + OVERSHOOT_MARGIN),
-                            info.unit_label()
-                        )),
-                        (None, true) => ui.label(
-                            RichText::new(format!(
-                                "Auto-stop on, but the controller has no over-temperature alarm: input error, PV over the program's highest SP + {PEAK_MARGIN:.0}, and PV over {} {} are watched",
-                                self.temp(self.prefs.max_sp + OVERSHOOT_MARGIN),
-                                info.unit_label()
-                            ))
-                            .color(AMBER),
-                        ),
-                        (_, false) => ui.label(
-                            RichText::new("Auto-stop is OFF (Settings): the app will not stop the program by itself")
-                                .color(AMBER),
-                        ),
-                    };
-                    ui.label(
-                        RichText::new("HEAT, cooling water and gas are not visible to the app; check them at the furnace.")
-                            .color(MUTED),
-                    );
-                    if matches!(self.origin, Origin::Loaded(n) | Origin::Written(n) if n as i32 == p) && !self.dirty {
-                        ui.label(format!("Program {p}: {}", self.summary(&info)));
-                        if let Some(extra) = chain_note(&self.recipe) {
-                            ui.label(
-                                RichText::new(format!("{extra}: the run continues past the profile shown"))
-                                    .color(AMBER),
-                            );
-                        }
-                    } else {
-                        ui.label(
-                            RichText::new(format!("Program {p} is not shown in the editor; choose it under Program to review its profile."))
-                                .color(MUTED),
-                        );
-                    }
+                Confirm::Run(n,_) => {
+                    egui::ScrollArea::vertical().max_height((ctx.content_rect().height()-170.).max(140.)).auto_shrink([false,true]).show(ui,|ui|{
+                        ui.add_enabled_ui(blocked.is_none(), |ui|self.run_review(ui,*n,&mut checks,&mut start_log));
+                    });
+                    allowed = checklist_ready(allowed,&checks);
                 }
             }
-            ui.add_space(10.0);
-            // Reserved line so the buttons do not move when the state changes.
-            ui.label(
-                RichText::new(if allowed {
-                    " ".to_string()
-                } else {
-                    if edited {
-                        "Not available now: the editor changed".to_string()
-                    } else {
-                        format!("Not available now: the controller is {}", state_text(self.state()))
+            ui.add_space(5.);
+            if let Some(reason)=&blocked {
+                ui.colored_label(ERROR,reason);
+            } else if !allowed && !run {
+                ui.colored_label(ERROR,format!("Controller is {}",state_text(self.state())));
+            } else if run {
+                ui.weak(if allowed {"Run starts heating after program verification."}else{"Complete all six checks to enable Run."});
+            }
+            ui.horizontal_wrapped(|ui|{
+                for (i,st) in self.stations.iter().enumerate(){
+                    if i!=self.sel && matches!(st.link,Link::Connected{..}) && ui.add(stop_button(&format!("Stop {}",st.prefs.name))).clicked(){
+                        stop_other=Some(i);
                     }
-                })
-                .color(ERROR),
-            );
+                }
+            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let label = match confirm {
-                    Confirm::Write(_) => "Save",
-                    Confirm::Run(_) => "Run",
+                    Confirm::Write(_) | Confirm::Create(_) => "Save",
+                    Confirm::Run(..) => "Start run",
                     Confirm::New | Confirm::Switch(_) | Confirm::Open(_) => "Discard",
                 };
                 if ui.add_enabled(allowed, primary_button(label)).clicked() {
@@ -4376,21 +5449,36 @@ impl App {
                 }
             });
         });
-        self.start_log_on_run = start_log;
+        if let Some(i) = stop_other {
+            self.confirm = None;
+            let previous = std::mem::replace(&mut self.sel, i);
+            self.emergency_stop("dialog");
+            self.sel = previous;
+            return;
+        }
+        if let Some(Confirm::Run(_, values)) = &mut self.confirm {
+            *values = checks;
+        }
+        if run && accept && allowed && !close {
+            self.start_log_on_run = start_log;
+        }
         if stop {
             self.pending_run = None;
             self.worker.send(Request::Run(RunCommand::Reset));
             self.confirm = None;
             return;
         }
-        if accept && allowed {
+        if accept && allowed && !close {
             match self.confirm.take() {
-                Some(Confirm::Write(n)) => self.worker.send(Request::WriteProgram {
-                    number: n,
-                    recipe: self.recipe.clone(),
-                    limits: self.limits(),
-                    select_after: false,
-                }),
+                Some(action @ (Confirm::Write(n) | Confirm::Create(n))) => {
+                    self.worker.send(Request::WriteProgram {
+                        create: matches!(action, Confirm::Create(_)),
+                        number: n,
+                        recipe: self.recipe.clone(),
+                        limits: self.limits(),
+                        select_after: false,
+                    })
+                }
                 Some(Confirm::New) => self.new_recipe(),
                 Some(Confirm::Open(path)) => {
                     self.dirty = false;
@@ -4405,7 +5493,11 @@ impl App {
                         self.worker.send(Request::ReadProgram(k));
                     }
                 }
-                Some(Confirm::Run(n)) => {
+                Some(Confirm::Run(n, _)) => {
+                    self.note(
+                        Level::Info,
+                        format!("Program {n} · All six operator checks confirmed"),
+                    );
                     if self.logging.is_none() && self.start_log_on_run {
                         let now = OffsetDateTime::now_utc().to_offset(self.offset);
                         let path = self.log_path(now);
@@ -4414,8 +5506,8 @@ impl App {
                     self.trip = None;
                     // A new Run starts a new plot.
                     self.last_run = None;
-                    if selected == Some(n as i32) {
-                        self.worker.send(Request::Run(RunCommand::Run));
+                    if self.prefs.es100 || selected == Some(n as i32) {
+                        self.worker.send(self.run_request(n));
                     } else {
                         // Run only after the controller reports program n
                         // selected; a failed selection starts nothing.
@@ -4447,6 +5539,154 @@ fn app_icon() -> egui::IconData {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn first_launch_preserves_existing_and_invalid_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config/config.json");
+        let first = Prefs::multi_defaults();
+        first.persist(&path, true).unwrap();
+        Prefs::default().persist(&path, true).unwrap();
+        assert_eq!(Prefs::read(&path).unwrap(), first);
+        for bad in ["{", r#"{"version":999}"#, r#"{"interval_s":-1}"#] {
+            std::fs::write(&path, bad).unwrap();
+            Prefs::default().persist(&path, true).unwrap();
+            assert!(Prefs::read(&path).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+        }
+    }
+
+    use super::*;
+    #[test]
+    fn group_actions_skip_parked_and_protect_running_or_logging_stations() {
+        let mut app = App::from_prefs(
+            egui::Context::default(),
+            UtcOffset::UTC,
+            true,
+            Prefs::multi_defaults(),
+        );
+        assert!(app.group_connectable());
+        app.sel = 2;
+        assert!(!app.group_connectable());
+        app.sel = 0;
+        app.reconnecting = Some("retry".into());
+        assert!(!app.group_connectable());
+        app.reconnecting = None;
+        app.link = Link::Connected {
+            label: "demo".into(),
+            simulated: true,
+        };
+        assert!(!app.group_disconnectable());
+        app.latest = Some(Snapshot {
+            run_state: RunState::Reset,
+            mv: Some(0.),
+            ..Default::default()
+        });
+        app.latest_at = Some(std::time::Instant::now());
+        assert!(app.group_disconnectable());
+        app.logging = Some("log.csv".into());
+        assert!(!app.group_disconnectable());
+        app.logging = None;
+        app.latest.as_mut().unwrap().run_state = RunState::Hold;
+        assert!(!app.group_disconnectable());
+        app.latest.as_mut().unwrap().run_state = RunState::Reset;
+        app.pending_run = Some((1, std::time::Instant::now()));
+        assert!(!app.group_disconnectable());
+    }
+    #[test]
+    fn each_run_needs_all_checks_and_live_eligibility() {
+        let mut checks = UNCHECKED;
+        assert!(!checklist_ready(true, &checks));
+        checks.fill(true);
+        assert!(checklist_ready(true, &checks));
+        assert!(!checklist_ready(false, &checks));
+        for i in 0..checks.len() {
+            let mut missing = checks;
+            missing[i] = false;
+            assert!(!checklist_ready(true, &missing));
+        }
+    }
+    #[test]
+    fn stale_or_heating_samples_block_review() {
+        let mut app = App::from_prefs(
+            egui::Context::default(),
+            UtcOffset::UTC,
+            true,
+            Prefs::default(),
+        );
+        app.link = Link::Connected {
+            label: "Test".into(),
+            simulated: true,
+        };
+        let n = app.prefs.program;
+        app.origin = Origin::Loaded(n);
+        app.recipe.segments.push(Segment {
+            sp: 25.,
+            time_s: 10.,
+            rate: None,
+            wait: false,
+        });
+        app.latest = Some(Snapshot {
+            mv: Some(0.),
+            pv: Some(23.),
+            run_state: RunState::Reset,
+            ..Default::default()
+        });
+        app.latest_at = Some(std::time::Instant::now());
+        assert_eq!(app.run_block(n), None);
+        app.latest_at = Some(std::time::Instant::now() - Duration::from_secs(5));
+        assert!(app.run_block(n).is_some());
+        app.latest_at = Some(std::time::Instant::now());
+        app.latest.as_mut().unwrap().mv = Some(1.);
+        assert!(app.run_block(n).is_some());
+    }
+    #[test]
+    fn three_furnaces_keep_assignments_and_skip_parked_slots() {
+        let ctx = egui::Context::default();
+        let mut app = App::from_prefs(ctx.clone(), UtcOffset::UTC, false, Prefs::multi_defaults());
+        assert_eq!(app.active_indices(), [0, 1]);
+        assert_eq!(app.stations[1].prefs.model(), "MILA-3000");
+        assert!(
+            app.stations
+                .iter()
+                .all(|s| matches!(s.link, Link::Disconnected))
+        );
+        let configs: Vec<_> = ["A", "B", "C"]
+            .into_iter()
+            .map(|name| Prefs {
+                name: name.into(),
+                parked: name == "C",
+                es100: name == "B",
+                serial_port: "COM4".into(),
+                port: "1-2".into(),
+                ..Default::default()
+            })
+            .collect();
+        let encoded = serde_json::to_string(&configs).unwrap();
+        let saved: Vec<Prefs> = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(configs, saved);
+        app.stations = saved
+            .into_iter()
+            .map(|p| Station::new(&ctx, UtcOffset::UTC, p))
+            .collect();
+        app.sel = 0;
+        assert_eq!(app.active_indices(), [0, 1]);
+        app.link = Link::Connecting;
+        app.sel = 1;
+        assert!(app.connection_problem(false).is_none());
+        app.sel = 2;
+        assert!(app.connection_problem(false).is_some());
+        app.prefs.parked = false;
+        assert!(app.connection_problem(false).is_some());
+        app.prefs.port.clear();
+        assert!(app.connection_problem(false).is_some());
+        app.prefs.port = "1-3".into();
+        assert!(app.connection_problem(false).is_none());
+        app.confirm = Some(Confirm::Run(1, [true; 6]));
+        app.saved_prefs = app.prefs.clone();
+        app.select_station(0);
+        assert!(app.stations[2].confirm.is_none());
+        assert!(!serde_json::from_str::<Prefs>("{}").unwrap().parked);
+    }
+    #[test]
     fn legacy_default_folders_move_custom_ones_stay() {
         let old = std::path::Path::new("/home/lab/Documents/KohdaLab Anneal");
         let defaults = super::Prefs {
@@ -4477,8 +5717,6 @@ mod tests {
         // Transparent corners outside the rounded tile.
         assert_eq!(icon.rgba[3], 0);
     }
-
-    use super::*;
 
     #[test]
     fn typed_durations() {
